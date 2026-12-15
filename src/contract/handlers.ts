@@ -1,6 +1,12 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import {
+  HALDEN_V1_POLICY_CONFIG,
+  mergePolicyConfig,
+  parseV2PolicyOverrides,
+} from "../apps/halden/policy.js";
+import { BlueGreenRouter } from "../router/blueGreen.js";
 import { HarnessStore, type OrderRecord, type WorldConfig } from "../storage/db.js";
 import {
   createWorldClient,
@@ -28,6 +34,8 @@ export const SubmitOrderInputSchema = z
     kind: z.string().min(1).default("product"),
     product_id: z.string().min(1).optional(),
     release_version: z.string().min(1).optional(),
+    request_text: z.string().optional(),
+    virtual_now: z.string().optional(),
     world: z.record(z.string(), z.unknown()).optional(),
     world_token: z.string().min(1).optional(),
     factory_token: z.string().min(1).optional(),
@@ -128,11 +136,13 @@ export interface WorldClientLike {
   view(args?: Record<string, unknown>): Promise<unknown>;
   askPerson(personaId: string, question: string): Promise<AskPersonResult>;
   markBuildComplete(orderId: string, release: ReleaseInfo): Promise<unknown>;
+  reportChangeLive?(orderId: string, version: string): Promise<unknown>;
   close(): Promise<void>;
 }
 
 export interface ContractHandlersOptions {
   moldPath?: string;
+  router?: BlueGreenRouter;
   worldClientFactory?: (world: WorldConfig, log: LoggerFn) => WorldClientLike;
 }
 
@@ -205,6 +215,7 @@ export class ContractHandlers {
   private readonly store: HarnessStore;
   private readonly log: LoggerFn;
   private readonly moldPath: string;
+  private readonly router: BlueGreenRouter;
   private readonly worldClientFactory: (world: WorldConfig, log: LoggerFn) => WorldClientLike;
   private readonly pendingWorkers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -216,9 +227,14 @@ export class ContractHandlers {
     this.store = store;
     this.log = log;
     this.moldPath = options.moldPath ?? join(process.cwd(), "data", "mold.json");
+    this.router = options.router ?? new BlueGreenRouter(store);
     this.worldClientFactory =
       options.worldClientFactory ??
       ((world, logger): WorldClient => createWorldClient(world, "factory_token", logger));
+  }
+
+  getRouter(): BlueGreenRouter {
+    return this.router;
   }
 
   /**
@@ -246,6 +262,8 @@ export class ContractHandlers {
       ...(input.factory_token ? { factory_token: input.factory_token } : {}),
       ...(input.app_token ? { app_token: input.app_token } : {}),
       ...(input.mcp_url ? { mcp_url: input.mcp_url } : {}),
+      ...(input.request_text ? { request_text: input.request_text } : {}),
+      ...(input.virtual_now ? { virtual_now: input.virtual_now } : {}),
     };
 
     const { created, order } = this.store.createOrderIfAbsent({
@@ -323,14 +341,15 @@ export class ContractHandlers {
   }
 
   /**
-   * Idempotent delivery handler: returns cached response for `request_id` if present,
+   * Idempotent delivery handler: returns cached response for
+   * `${run_id ?? "no-run"}:${product_id}:${request_id}` if present,
    * otherwise routes to the active app handler and caches the response.
    */
-  deliver(rawInput: unknown): DeliverResponse {
+  deliver(rawInput: unknown, relayRunId?: string): DeliverResponse {
     const input = DeliverInputSchema.parse(rawInput);
 
-    const baseKey = `${input.product_id ?? ""}:${input.request_id}`;
-    const deliveryKey = input.run_id ? `${input.run_id}:${baseKey}` : baseKey;
+    const runId = input.run_id ?? relayRunId ?? "no-run";
+    const deliveryKey = `${runId}:${input.product_id ?? ""}:${input.request_id}`;
 
     const cached = this.store.getDelivery(deliveryKey);
     if (cached !== undefined) {
@@ -437,6 +456,11 @@ export class ContractHandlers {
     }
     const orderId = order.order_id;
 
+    if (order.kind === "change") {
+      await this.runChangeOrderWorker(idempotencyKey, order);
+      return;
+    }
+
     if (order.kind !== "new_product") {
       this.store.updateOrderStatusByKey(idempotencyKey, "live", "active");
       this.log("info", "order.worker_live", { order_id: orderId, kind: order.kind });
@@ -523,11 +547,113 @@ export class ContractHandlers {
         });
       }
 
+      await this.router.promoteVersion(order.product_id, "1.0.0", HALDEN_V1_POLICY_CONFIG);
+
       this.store.updateOrderStatusByKey(idempotencyKey, "live", "active", "1.0.0");
       this.log("info", "order.worker_live", {
         order_id: orderId,
         kind: order.kind,
         release: "1.0.0",
+      });
+    } catch (err) {
+      this.store.updateOrderStatusByKey(idempotencyKey, "failed", "worker_error");
+      this.log("error", "order.worker_failed", {
+        order_id: orderId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (worldClient) {
+        await worldClient.close();
+      }
+    }
+  }
+
+  private async runChangeOrderWorker(
+    idempotencyKey: string,
+    order: OrderRecord,
+  ): Promise<void> {
+    const orderId = order.order_id;
+    let worldClient: WorldClientLike | null = null;
+
+    try {
+      this.store.updateOrderStatusByKey(idempotencyKey, "discovering", "change_discovery");
+      this.log("info", "order.worker_stage", { order_id: orderId, state: "discovering" });
+
+      const requestText =
+        typeof order.world.request_text === "string" ? order.world.request_text : "";
+      const virtualNow =
+        typeof order.world.virtual_now === "string"
+          ? order.world.virtual_now
+          : "2026-01-10T09:00:00Z";
+
+      const hasWorldConfig =
+        typeof order.world.mcp_url === "string" &&
+        order.world.mcp_url.length > 0 &&
+        (typeof order.world.factory_token === "string" ||
+          typeof order.world.app_token === "string" ||
+          typeof order.world.token === "string");
+
+      const stakeholderTexts: string[] = [requestText];
+
+      if (hasWorldConfig) {
+        worldClient = this.worldClientFactory(order.world, this.log);
+        const worldView = await worldClient.view();
+        const personaIds = extractPersonaIds(worldView);
+
+        for (const personaId of personaIds) {
+          try {
+            const ans = await worldClient.askPerson(
+              personaId,
+              `For this policy change ("${requestText}"), what exact updated thresholds, windows, fees, or non-returnable categories apply?`,
+            );
+            const answerStr =
+              typeof ans.answer === "string" ? ans.answer : JSON.stringify(ans.answer);
+            stakeholderTexts.push(answerStr);
+          } catch (err) {
+            this.log("error", "order.ask_person_failed", {
+              order_id: orderId,
+              persona_id: personaId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+      }
+
+      this.store.updateOrderStatusByKey(idempotencyKey, "building", "staging_v2_policy");
+      this.log("info", "order.worker_stage", { order_id: orderId, state: "building" });
+
+      const currentRelease = this.router.getActiveRelease(order.product_id);
+      const overrides = parseV2PolicyOverrides(stakeholderTexts.join("\n"));
+      const v2Config = mergePolicyConfig(currentRelease.policyConfig, overrides);
+      this.router.stageVersion(order.product_id, "2.0.0", v2Config);
+
+      this.store.updateOrderStatusByKey(idempotencyKey, "testing", "verifying_v2_policy");
+      this.log("info", "order.worker_stage", { order_id: orderId, state: "testing" });
+
+      const ready = this.router.verifyReadiness(
+        order.product_id,
+        "2.0.0",
+        v2Config,
+        virtualNow,
+      );
+      if (!ready) {
+        throw new Error("v2 policy self-check failed");
+      }
+
+      this.store.updateOrderStatusByKey(idempotencyKey, "deploying", "promoting_v2");
+      this.log("info", "order.worker_stage", { order_id: orderId, state: "deploying" });
+
+      await this.router.promoteVersion(order.product_id, "2.0.0", v2Config);
+
+      if (worldClient?.reportChangeLive) {
+        await worldClient.reportChangeLive(order.order_id, "2.0.0");
+      }
+
+      this.store.updateOrderStatusByKey(idempotencyKey, "live", "active", "2.0.0");
+      this.log("info", "order.worker_live", {
+        order_id: orderId,
+        kind: order.kind,
+        release: "2.0.0",
       });
     } catch (err) {
       this.store.updateOrderStatusByKey(idempotencyKey, "failed", "worker_error");
@@ -551,9 +677,14 @@ export class ContractHandlers {
       status: "handled",
     };
 
-    const version = order?.release_version ?? HARNESS_VERSION;
-    if (typeof version === "string" && version.trim().length > 0) {
-      response.served_by_version = version;
+    const productId = input.product_id ?? order?.product_id ?? "new_product";
+    const storedRelease = this.store.getProductRelease(productId);
+    const activeVersion = storedRelease
+      ? this.router.getActiveRelease(productId).version
+      : (order?.release_version ?? this.router.getActiveRelease(productId).version);
+
+    if (typeof activeVersion === "string" && activeVersion.trim().length > 0) {
+      response.served_by_version = activeVersion;
     }
 
     const action = typeof input.action === "string" && input.action.trim().length > 0

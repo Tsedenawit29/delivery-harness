@@ -54,6 +54,13 @@ export interface PendingApprovalRecord {
   updated_at: string;
 }
 
+export interface ProductReleaseRecord {
+  product_id: string;
+  active_version: string;
+  policy_json: string;
+  updated_at: string;
+}
+
 export class HarnessStore {
   private readonly db: DatabaseSync;
 
@@ -187,6 +194,13 @@ export class HarnessStore {
       CREATE INDEX IF NOT EXISTS idx_pending_approvals_approval_id
         ON pending_approvals(approval_id)
         WHERE approval_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS product_releases (
+        product_id TEXT PRIMARY KEY,
+        active_version TEXT NOT NULL,
+        policy_json TEXT NOT NULL DEFAULT '{}',
+        updated_at TEXT NOT NULL
+      );
     `);
   }
 
@@ -444,6 +458,32 @@ export class HarnessStore {
     );
     const res = stmt.run(status, now, ticketOrApprovalId, ticketOrApprovalId);
     return Number(res.changes) > 0;
+  }
+
+  getProductRelease(productId: string): ProductReleaseRecord | undefined {
+    const stmt = this.db.prepare(
+      `SELECT product_id, active_version, policy_json, updated_at
+       FROM product_releases
+       WHERE product_id = ?`,
+    );
+    return stmt.get(productId) as ProductReleaseRecord | undefined;
+  }
+
+  setProductRelease(
+    productId: string,
+    activeVersion: string,
+    policyConfig: unknown,
+  ): void {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT INTO product_releases (product_id, active_version, policy_json, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(product_id) DO UPDATE SET
+         active_version = excluded.active_version,
+         policy_json = excluded.policy_json,
+         updated_at = excluded.updated_at`,
+    );
+    stmt.run(productId, activeVersion, JSON.stringify(policyConfig ?? {}), now);
   }
 
   close(): void {

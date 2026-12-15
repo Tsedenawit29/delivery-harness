@@ -124,5 +124,47 @@ describe("RelayClient helpers and dispatch", () => {
       error: "boom",
     });
   });
+
+  it("passes Relay item run_id into deliver for run-scoped idempotency", async () => {
+    const first = await relay.handleItem({
+      message_id: "m-run1",
+      kind: "call",
+      run_id: "run-1",
+      tool: "deliver",
+      args: {
+        request_id: "req-same",
+        product_id: "halden",
+        action: "run1_action",
+      },
+    });
+
+    const firstRetry = await relay.handleItem({
+      message_id: "m-run1-retry",
+      kind: "call",
+      run_id: "run-1",
+      tool: "deliver",
+      args: {
+        request_id: "req-same",
+        product_id: "halden",
+        action: "ignored_on_retry",
+      },
+    });
+
+    const secondRun = await relay.handleItem({
+      message_id: "m-run2",
+      kind: "call",
+      run_id: "run-2",
+      tool: "deliver",
+      args: {
+        request_id: "req-same",
+        product_id: "halden",
+        action: "run2_action",
+      },
+    });
+
+    expect(firstRetry).toEqual(first);
+    expect((first as { summary: string }).summary).toContain("(run1_action)");
+    expect((secondRun as { summary: string }).summary).toContain("(run2_action)");
+  });
 });
 

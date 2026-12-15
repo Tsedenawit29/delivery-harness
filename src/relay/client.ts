@@ -11,6 +11,7 @@ export type RelayItemKind = "health" | "call" | "webhook" | "probe";
 export interface RelayInboxItem {
   message_id: string;
   kind: RelayItemKind | string;
+  run_id?: string;
   method?: string;
   tool?: string;
   name?: string;
@@ -443,7 +444,10 @@ export class RelayClient {
           case "order_status":
             return this.handlers.orderStatus(args);
           case "deliver":
-            return this.handlers.deliver(args);
+            return this.handlers.deliver(
+              args,
+              typeof item.run_id === "string" ? item.run_id : undefined,
+            );
           case "webhook":
             return this.handlers.webhook(args);
           default:

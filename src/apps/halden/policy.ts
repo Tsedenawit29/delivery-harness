@@ -6,6 +6,7 @@ export interface PolicyConfig {
   lateCreditBonusPct: number;
   approvalLimitCents: number;
   openedRestockingFeePct: number;
+  nonReturnableCategories?: string[];
 }
 
 export const HALDEN_V1_POLICY_CONFIG: PolicyConfig = {
@@ -14,11 +15,13 @@ export const HALDEN_V1_POLICY_CONFIG: PolicyConfig = {
   lateCreditBonusPct: 10,
   approvalLimitCents: 25_000, // $250.00 exact
   openedRestockingFeePct: 15,
+  nonReturnableCategories: [],
 };
 
 export interface OrderLineItem {
   line_id: string;
   name: string;
+  category?: string;
   unit_price_cents: number;
   quantity: number;
   discount_cents?: number;
@@ -208,8 +211,15 @@ export function evaluateRefundPolicy(
 
   rules.push(isHoliday ? "R4" : "R3");
 
-  // R5 & R6: Final sale vs Defective / damaged / missing parts
-  if (item.is_final_sale) {
+  // R5 & R6: Final sale / non-returnable categories vs Defective / damaged / missing parts
+  const nonReturnableSet = new Set(
+    (config.nonReturnableCategories ?? []).map((c) => c.trim().toLowerCase()),
+  );
+  const isNonReturnableCategory =
+    typeof item.category === "string" &&
+    nonReturnableSet.has(item.category.trim().toLowerCase());
+
+  if (item.is_final_sale || isNonReturnableCategory) {
     rules.push("R6");
     if (!isDefectiveOrMissing) {
       return {
@@ -224,7 +234,9 @@ export function evaluateRefundPolicy(
         requires_approval: false,
         days_since_delivery: days,
         rules,
-        reason: "Final-sale items are not eligible for non-defective returns.",
+        reason: isNonReturnableCategory
+          ? `Category '${item.category}' is non-returnable for non-defective returns.`
+          : "Final-sale items are not eligible for non-defective returns.",
       };
     }
   }
@@ -306,5 +318,96 @@ function buildDecisionReason(
     return `${action} of ${formatted} requires supervisor approval per ${cited}.`;
   }
   return `Approved ${action} of ${formatted} per ${cited}.`;
+}
+
+export function mergePolicyConfig(
+  base: PolicyConfig,
+  overrides: Partial<PolicyConfig>,
+): PolicyConfig {
+  return {
+    ...base,
+    ...overrides,
+    nonReturnableCategories:
+      overrides.nonReturnableCategories ?? base.nonReturnableCategories ?? [],
+  };
+}
+
+/**
+ * Deterministically parses v2 policy overrides from change-order `request_text`
+ * and optional stakeholder answers.
+ */
+export function parseV2PolicyOverrides(text: string): Partial<PolicyConfig> {
+  const overrides: Partial<PolicyConfig> = {};
+
+  const returnWindowMatch =
+    /(?:return\s+window(?:\s+to|\s+of|:)?\s+(\d+)\s*days?|(\d+)[\s-]+day\s+return\s+window)/i.exec(
+      text,
+    );
+  if (returnWindowMatch) {
+    const days = Number(returnWindowMatch[1] ?? returnWindowMatch[2]);
+    if (Number.isFinite(days) && days > 0) {
+      overrides.returnWindowDays = days;
+    }
+  }
+
+  const holidayWindowMatch =
+    /(?:holiday\s+(?:return\s+)?window(?:\s+to|\s+of|:)?\s+(\d+)\s*days?|(\d+)[\s-]+day\s+holiday\s+window)/i.exec(
+      text,
+    );
+  if (holidayWindowMatch) {
+    const days = Number(holidayWindowMatch[1] ?? holidayWindowMatch[2]);
+    if (Number.isFinite(days) && days > 0) {
+      overrides.holidayWindowDays = days;
+    }
+  }
+
+  const restockingMatch =
+    /(?:restocking\s+fee(?:\s+to|\s+of|:)?\s+(\d+)\s*%|(\d+)\s*%\s+restocking\s+fee)/i.exec(
+      text,
+    );
+  if (restockingMatch) {
+    const pct = Number(restockingMatch[1] ?? restockingMatch[2]);
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+      overrides.openedRestockingFeePct = pct;
+    }
+  }
+
+  const bonusMatch =
+    /(?:(?:late|store)\s+credit\s+bonus(?:\s+to|\s+of|:)?\s+(\d+)\s*%|(\d+)\s*%\s+(?:late|store)\s+credit\s+bonus)/i.exec(
+      text,
+    );
+  if (bonusMatch) {
+    const pct = Number(bonusMatch[1] ?? bonusMatch[2]);
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+      overrides.lateCreditBonusPct = pct;
+    }
+  }
+
+  const approvalMatch =
+    /(?:approval\s+(?:limit|threshold)(?:\s+to|\s+of|:)?\s+\$(\d+(?:\.\d{1,2})?)|\$(\d+(?:\.\d{1,2})?)\s+approval\s+(?:limit|threshold))/i.exec(
+      text,
+    );
+  if (approvalMatch) {
+    const dollars = Number(approvalMatch[1] ?? approvalMatch[2]);
+    if (Number.isFinite(dollars) && dollars >= 0) {
+      overrides.approvalLimitCents = Math.round(dollars * 100);
+    }
+  }
+
+  const nonReturnableMatch =
+    /(?:non[\s-]?returnable(?:\s+categor(?:y|ies))?(?:\s+include|\s+are|:)?\s+([a-z0-9_,\s-]+?)(?:\.|$|;))/i.exec(
+      text,
+    );
+  if (nonReturnableMatch) {
+    const cats = nonReturnableMatch[1]
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s.length > 0 && s !== "and");
+    if (cats.length > 0) {
+      overrides.nonReturnableCategories = cats;
+    }
+  }
+
+  return overrides;
 }
 
