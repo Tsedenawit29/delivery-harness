@@ -1,4 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ContractHandlers } from "./handlers.js";
 import { createStore, HarnessStore } from "../storage/db.js";
 
@@ -141,6 +144,86 @@ describe("ContractHandlers (Factory contract v1)", () => {
       stage: "settled",
       release: "0.1.0",
     });
+  });
+
+  it("new_product worker runs discovery, saves mold.json, calls mark_build_complete, and transitions to live", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "harness-mold-"));
+    const moldPath = join(tempDir, "mold.json");
+    const observedStates: string[] = [];
+
+    const mockWorldClient = {
+      view: vi.fn().mockResolvedValue({ location: "halden_trail" }),
+      askPerson: vi.fn().mockImplementation(async (person: string, question: string) => ({
+        person,
+        question,
+        answer: `${person} answer`,
+      })),
+      markBuildComplete: vi.fn().mockResolvedValue({ ok: true }),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const origUpdate = store.updateOrderStatus.bind(store);
+    vi.spyOn(store, "updateOrderStatus").mockImplementation((id, state, stage, release) => {
+      observedStates.push(state);
+      return origUpdate(id, state, stage, release);
+    });
+
+    const newProductHandlers = new ContractHandlers(store, noopLog, {
+      moldPath,
+      worldClientFactory: () => mockWorldClient,
+    });
+
+    try {
+      const res = newProductHandlers.submitOrder({
+        order_id: "ord-np-1",
+        kind: "new_product",
+        product_id: "halden-refund-desk",
+        world: {
+          mcp_url: "https://world.test/mcp",
+          factory_token: "f-tok",
+        },
+      });
+      expect(res).toEqual({ accepted: true, product_id: "halden-refund-desk" });
+
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      expect(observedStates).toEqual([
+        "discovering",
+        "building",
+        "testing",
+        "deploying",
+        "live",
+      ]);
+      expect(mockWorldClient.view).toHaveBeenCalledTimes(1);
+      expect(mockWorldClient.askPerson.mock.calls.map((c) => c[0])).toEqual([
+        "rosa",
+        "tomas",
+        "ivy",
+        "sam",
+      ]);
+      expect(mockWorldClient.markBuildComplete).toHaveBeenCalledWith("1.0.0");
+      expect(mockWorldClient.close).toHaveBeenCalledTimes(1);
+
+      const mold = JSON.parse(readFileSync(moldPath, "utf8")) as Record<string, unknown>;
+      expect(mold.order_id).toBe("ord-np-1");
+      expect(mold.version).toBe("1.0.0");
+      expect(mold.world_view).toEqual({ location: "halden_trail" });
+      expect(Object.keys(mold.people as Record<string, unknown>)).toEqual([
+        "rosa",
+        "tomas",
+        "ivy",
+        "sam",
+      ]);
+
+      expect(newProductHandlers.orderStatus({ order_id: "ord-np-1" })).toEqual({
+        state: "live",
+        stage: "active",
+        release: "1.0.0",
+      });
+    } finally {
+      newProductHandlers.dispose();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });
 

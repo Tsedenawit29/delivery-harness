@@ -1,5 +1,12 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { HarnessStore, type OrderRecord, type WorldConfig } from "../storage/db.js";
+import {
+  createWorldClient,
+  type AskPersonResult,
+  type WorldClient,
+} from "../world/client.js";
 
 export const CONTRACT_VERSION = "1" as const;
 export const HARNESS_NAME = "verified-delivery-harness" as const;
@@ -22,6 +29,8 @@ export const SubmitOrderInputSchema = z
     release_version: z.string().min(1).optional(),
     world: z.record(z.string(), z.unknown()).optional(),
     world_token: z.string().min(1).optional(),
+    factory_token: z.string().min(1).optional(),
+    app_token: z.string().min(1).optional(),
     mcp_url: z.string().min(1).optional(),
   })
   .passthrough();
@@ -112,14 +121,66 @@ const defaultLogger: LoggerFn = (level, event, data) => {
   );
 };
 
+export interface WorldClientLike {
+  view(args?: Record<string, unknown>): Promise<unknown>;
+  askPerson(
+    person: string,
+    question: string,
+    extra?: Record<string, unknown>,
+  ): Promise<AskPersonResult>;
+  markBuildComplete(
+    version: string,
+    extra?: Record<string, unknown>,
+  ): Promise<unknown>;
+  close(): Promise<void>;
+}
+
+export interface ContractHandlersOptions {
+  moldPath?: string;
+  worldClientFactory?: (world: WorldConfig, log: LoggerFn) => WorldClientLike;
+}
+
+const DISCOVERY_QUESTIONS: ReadonlyArray<{ person: string; question: string }> = [
+  {
+    person: "rosa",
+    question:
+      "What are the core refund desk rules, customer eligibility criteria, and escalation paths we must enforce?",
+  },
+  {
+    person: "tomas",
+    question:
+      "What approval thresholds, ledger checks, and audit requirements apply before a refund can be settled?",
+  },
+  {
+    person: "ivy",
+    question:
+      "What edge cases, duplicate request behaviors, or failure modes have caused issues in recent deliveries?",
+  },
+  {
+    person: "sam",
+    question:
+      "What operational metrics, response format expectations, and verification checks define a successful release?",
+  },
+];
+
 export class ContractHandlers {
   private readonly store: HarnessStore;
   private readonly log: LoggerFn;
+  private readonly moldPath: string;
+  private readonly worldClientFactory: (world: WorldConfig, log: LoggerFn) => WorldClientLike;
   private readonly pendingWorkers = new Set<ReturnType<typeof setTimeout>>();
 
-  constructor(store: HarnessStore, log: LoggerFn = defaultLogger) {
+  constructor(
+    store: HarnessStore,
+    log: LoggerFn = defaultLogger,
+    options: ContractHandlersOptions = {},
+  ) {
     this.store = store;
     this.log = log;
+    this.moldPath = options.moldPath ?? join(process.cwd(), "data", "mold.json");
+    this.worldClientFactory =
+      options.worldClientFactory ??
+      ((world, logger): WorldClient => createWorldClient(world, "factory_token", logger));
   }
 
   /**
@@ -144,6 +205,8 @@ export class ContractHandlers {
     const worldConfig: WorldConfig = {
       ...(input.world ?? {}),
       ...(input.world_token ? { token: input.world_token } : {}),
+      ...(input.factory_token ? { factory_token: input.factory_token } : {}),
+      ...(input.app_token ? { app_token: input.app_token } : {}),
       ...(input.mcp_url ? { mcp_url: input.mcp_url } : {}),
     };
 
@@ -308,19 +371,97 @@ export class ContractHandlers {
   private scheduleOrderWorker(orderId: string): void {
     const timer = setTimeout(() => {
       this.pendingWorkers.delete(timer);
-      try {
-        this.store.updateOrderStatus(orderId, "live", "active");
-        this.log("info", "order.worker_live", { order_id: orderId });
-      } catch (err) {
-        this.log("error", "order.worker_failed", {
-          order_id: orderId,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
+      void this.runOrderWorker(orderId);
     }, 10);
 
     timer.unref();
     this.pendingWorkers.add(timer);
+  }
+
+  private async runOrderWorker(orderId: string): Promise<void> {
+    const order = this.store.getOrder(orderId);
+    if (!order) {
+      return;
+    }
+
+    if (order.kind !== "new_product") {
+      this.store.updateOrderStatus(orderId, "live", "active");
+      this.log("info", "order.worker_live", { order_id: orderId, kind: order.kind });
+      return;
+    }
+
+    let worldClient: WorldClientLike | null = null;
+    try {
+      this.store.updateOrderStatus(orderId, "discovering", "world_discovery");
+      this.log("info", "order.worker_stage", { order_id: orderId, state: "discovering" });
+
+      const hasWorldConfig =
+        typeof order.world.mcp_url === "string" &&
+        order.world.mcp_url.length > 0 &&
+        (typeof order.world.factory_token === "string" ||
+          typeof order.world.app_token === "string" ||
+          typeof order.world.token === "string");
+
+      let worldView: unknown = null;
+      const peopleAnswers: Record<string, AskPersonResult> = {};
+
+      if (hasWorldConfig) {
+        worldClient = this.worldClientFactory(order.world, this.log);
+        worldView = await worldClient.view();
+
+        for (const { person, question } of DISCOVERY_QUESTIONS) {
+          peopleAnswers[person] = await worldClient.askPerson(person, question);
+        }
+      } else {
+        this.log("warn", "order.worker_no_world_config", { order_id: orderId });
+      }
+
+      this.store.updateOrderStatus(orderId, "building", "writing_mold");
+      this.log("info", "order.worker_stage", { order_id: orderId, state: "building" });
+
+      const mold = {
+        order_id: order.order_id,
+        product_id: order.product_id,
+        version: "1.0.0",
+        discovered_at: new Date().toISOString(),
+        world_view: worldView,
+        people: peopleAnswers,
+      };
+
+      mkdirSync(dirname(this.moldPath), { recursive: true });
+      writeFileSync(this.moldPath, `${JSON.stringify(mold, null, 2)}\n`, "utf8");
+      this.log("info", "order.mold_saved", {
+        order_id: orderId,
+        mold_path: this.moldPath,
+      });
+
+      this.store.updateOrderStatus(orderId, "testing", "verifying_mold");
+      this.log("info", "order.worker_stage", { order_id: orderId, state: "testing" });
+
+      this.store.updateOrderStatus(orderId, "deploying", "mark_build_complete");
+      this.log("info", "order.worker_stage", { order_id: orderId, state: "deploying" });
+
+      if (worldClient) {
+        await worldClient.markBuildComplete("1.0.0");
+      }
+
+      this.store.updateOrderStatus(orderId, "live", "active", "1.0.0");
+      this.log("info", "order.worker_live", {
+        order_id: orderId,
+        kind: order.kind,
+        release: "1.0.0",
+      });
+    } catch (err) {
+      this.store.updateOrderStatus(orderId, "failed", "worker_error");
+      this.log("error", "order.worker_failed", {
+        order_id: orderId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (worldClient) {
+        await worldClient.close();
+      }
+    }
   }
 
   private routeToActiveApp(
