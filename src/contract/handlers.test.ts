@@ -1,4 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ContractHandlers } from "./handlers.js";
 import { createStore, HarnessStore } from "../storage/db.js";
 
@@ -37,9 +40,10 @@ describe("ContractHandlers (Factory contract v1)", () => {
 
     expect(first).toEqual({ accepted: true, product_id: "halden-refund-desk" });
 
-    // Duplicate order_id returns accepted without overwriting
+    // Duplicate run_id:order_id returns accepted without overwriting
     const duplicate = handlers.submitOrder({
       order_id: "ord-123",
+      run_id: "run-1",
       kind: "refund_desk",
       product_id: "other-product",
     });
@@ -141,6 +145,143 @@ describe("ContractHandlers (Factory contract v1)", () => {
       stage: "settled",
       release: "0.1.0",
     });
+  });
+
+  it("new_product worker runs discovery, saves mold.json, calls mark_build_complete, and transitions to live", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "harness-mold-"));
+    const moldPath = join(tempDir, "mold.json");
+    const observedStates: string[] = [];
+
+    const mockWorldClient = {
+      view: vi.fn().mockResolvedValue({
+        location: "halden_trail",
+        personas: [
+          { persona_id: "p_rosa" },
+          { persona_id: "p_tomas" },
+          { persona_id: "p_ivy" },
+        ],
+      }),
+      askPerson: vi.fn().mockImplementation(async (personaId: string, question: string) => {
+        if (personaId === "p_tomas") {
+          throw new Error("persona temporarily unavailable");
+        }
+        return {
+          persona_id: personaId,
+          question,
+          answer: `${personaId} answer`,
+        };
+      }),
+      markBuildComplete: vi.fn().mockResolvedValue({ ok: true }),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const origUpdate = store.updateOrderStatusByKey.bind(store);
+    vi.spyOn(store, "updateOrderStatusByKey").mockImplementation((key, state, stage, release) => {
+      observedStates.push(state);
+      return origUpdate(key, state, stage, release);
+    });
+
+    const newProductHandlers = new ContractHandlers(store, noopLog, {
+      moldPath,
+      worldClientFactory: () => mockWorldClient,
+    });
+
+    try {
+      const res = newProductHandlers.submitOrder({
+        order_id: "ord-np-1",
+        kind: "new_product",
+        product_id: "halden-refund-desk",
+        world: {
+          mcp_url: "https://world.test/mcp",
+          factory_token: "f-tok",
+        },
+      });
+      expect(res).toEqual({ accepted: true, product_id: "halden-refund-desk" });
+
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      expect(observedStates).toEqual([
+        "discovering",
+        "building",
+        "testing",
+        "deploying",
+        "live",
+      ]);
+      expect(mockWorldClient.view).toHaveBeenCalledTimes(1);
+      expect(mockWorldClient.askPerson.mock.calls.map((c) => c[0])).toEqual([
+        "p_rosa",
+        "p_tomas",
+        "p_ivy",
+      ]);
+      expect(mockWorldClient.markBuildComplete).toHaveBeenCalledWith("ord-np-1", {
+        version: "1.0.0",
+        product_id: "halden-refund-desk",
+      });
+      expect(mockWorldClient.close).toHaveBeenCalledTimes(1);
+
+      const mold = JSON.parse(readFileSync(moldPath, "utf8")) as Record<string, unknown>;
+      expect(mold.order_id).toBe("ord-np-1");
+      expect(mold.version).toBe("1.0.0");
+      expect(mold.world_view).toMatchObject({ location: "halden_trail" });
+      expect(Object.keys(mold.people as Record<string, unknown>)).toEqual([
+        "p_rosa",
+        "p_tomas",
+        "p_ivy",
+      ]);
+
+      expect(newProductHandlers.orderStatus({ order_id: "ord-np-1" })).toEqual({
+        state: "live",
+        stage: "active",
+        release: "1.0.0",
+      });
+    } finally {
+      newProductHandlers.dispose();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("scopes submit_order and deliver idempotency to run_id/product_id while order_status returns most recent", () => {
+    const r1 = handlers.submitOrder({
+      run_id: "run-A",
+      order_id: "shared-ord",
+      kind: "product",
+      product_id: "prod-A",
+      release_version: "1.0.0",
+    });
+    const r2 = handlers.submitOrder({
+      run_id: "run-B",
+      order_id: "shared-ord",
+      kind: "product",
+      product_id: "prod-B",
+      release_version: "2.0.0",
+    });
+
+    expect(r1).toEqual({ accepted: true, product_id: "prod-A" });
+    expect(r2).toEqual({ accepted: true, product_id: "prod-B" });
+    expect(handlers.orderStatus({ order_id: "shared-ord" }).release).toBe("2.0.0");
+
+    const d1 = handlers.deliver({
+      run_id: "run-A",
+      product_id: "prod-A",
+      request_id: "req-shared",
+      action: "first",
+    });
+    const d2 = handlers.deliver({
+      run_id: "run-B",
+      product_id: "prod-B",
+      request_id: "req-shared",
+      action: "second",
+    });
+    const d2Repeat = handlers.deliver({
+      run_id: "run-B",
+      product_id: "prod-B",
+      request_id: "req-shared",
+      action: "ignored",
+    });
+
+    expect(d1.summary).toContain("(first)");
+    expect(d2.summary).toContain("(second)");
+    expect(d2Repeat).toEqual(d2);
   });
 });
 

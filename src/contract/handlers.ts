@@ -1,5 +1,13 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { HarnessStore, type OrderRecord, type WorldConfig } from "../storage/db.js";
+import {
+  createWorldClient,
+  type AskPersonResult,
+  type ReleaseInfo,
+  type WorldClient,
+} from "../world/client.js";
 
 export const CONTRACT_VERSION = "1" as const;
 export const HARNESS_NAME = "verified-delivery-harness" as const;
@@ -22,6 +30,8 @@ export const SubmitOrderInputSchema = z
     release_version: z.string().min(1).optional(),
     world: z.record(z.string(), z.unknown()).optional(),
     world_token: z.string().min(1).optional(),
+    factory_token: z.string().min(1).optional(),
+    app_token: z.string().min(1).optional(),
     mcp_url: z.string().min(1).optional(),
   })
   .passthrough();
@@ -62,6 +72,8 @@ export interface OrderStatusResponse {
 export const DeliverInputSchema = z
   .object({
     request_id: z.string().min(1, "request_id is required"),
+    product_id: z.string().min(1).optional(),
+    run_id: z.string().min(1).optional(),
     order_id: z.string().min(1).optional(),
     action: z.string().min(1).optional(),
     payload: z.unknown().optional(),
@@ -112,14 +124,101 @@ const defaultLogger: LoggerFn = (level, event, data) => {
   );
 };
 
+export interface WorldClientLike {
+  view(args?: Record<string, unknown>): Promise<unknown>;
+  askPerson(personaId: string, question: string): Promise<AskPersonResult>;
+  markBuildComplete(orderId: string, release: ReleaseInfo): Promise<unknown>;
+  close(): Promise<void>;
+}
+
+export interface ContractHandlersOptions {
+  moldPath?: string;
+  worldClientFactory?: (world: WorldConfig, log: LoggerFn) => WorldClientLike;
+}
+
+const DEFAULT_DISCOVERY_QUESTION =
+  "What are the core rules, approval thresholds, edge cases, and verification expectations for this product?";
+
+/**
+ * Extracts persona IDs from a `view()` response without hardcoding any persona names.
+ */
+export function extractPersonaIds(viewResult: unknown): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+
+  const addId = (val: unknown) => {
+    if (typeof val === "string" && val.trim().length > 0 && !seen.has(val)) {
+      seen.add(val);
+      ids.push(val);
+    }
+  };
+
+  const inspectCollection = (collection: unknown) => {
+    if (Array.isArray(collection)) {
+      for (const entry of collection) {
+        if (typeof entry === "string") {
+          addId(entry);
+        } else if (entry && typeof entry === "object") {
+          const rec = entry as Record<string, unknown>;
+          addId(rec.persona_id ?? rec.id ?? rec.key);
+        }
+      }
+      return;
+    }
+
+    if (collection && typeof collection === "object") {
+      for (const [key, val] of Object.entries(collection as Record<string, unknown>)) {
+        if (val && typeof val === "object") {
+          const rec = val as Record<string, unknown>;
+          addId(rec.persona_id ?? rec.id ?? key);
+        } else {
+          addId(key);
+        }
+      }
+    }
+  };
+
+  const inspectObject = (obj: unknown) => {
+    if (!obj || typeof obj !== "object") {
+      return;
+    }
+    const rec = obj as Record<string, unknown>;
+    for (const key of ["personas", "people", "characters", "cast"]) {
+      if (rec[key] !== undefined) {
+        inspectCollection(rec[key]);
+      }
+    }
+  };
+
+  inspectObject(viewResult);
+  if (viewResult && typeof viewResult === "object") {
+    const rec = viewResult as Record<string, unknown>;
+    for (const nestedKey of ["world", "scenario", "data"]) {
+      inspectObject(rec[nestedKey]);
+    }
+  }
+
+  return ids;
+}
+
 export class ContractHandlers {
   private readonly store: HarnessStore;
   private readonly log: LoggerFn;
+  private readonly moldPath: string;
+  private readonly worldClientFactory: (world: WorldConfig, log: LoggerFn) => WorldClientLike;
   private readonly pendingWorkers = new Set<ReturnType<typeof setTimeout>>();
 
-  constructor(store: HarnessStore, log: LoggerFn = defaultLogger) {
+  constructor(
+    store: HarnessStore,
+    log: LoggerFn = defaultLogger,
+    options: ContractHandlersOptions = {},
+  ) {
     this.store = store;
     this.log = log;
+    this.moldPath = options.moldPath ?? join(process.cwd(), "data", "mold.json");
+    this.worldClientFactory =
+      options.worldClientFactory ??
+      ((world, logger): WorldClient => createWorldClient(world, "factory_token", logger));
   }
 
   /**
@@ -144,6 +243,8 @@ export class ContractHandlers {
     const worldConfig: WorldConfig = {
       ...(input.world ?? {}),
       ...(input.world_token ? { token: input.world_token } : {}),
+      ...(input.factory_token ? { factory_token: input.factory_token } : {}),
+      ...(input.app_token ? { app_token: input.app_token } : {}),
       ...(input.mcp_url ? { mcp_url: input.mcp_url } : {}),
     };
 
@@ -160,14 +261,18 @@ export class ContractHandlers {
 
     if (created) {
       this.log("info", "order.accepted", {
+        idempotency_key: order.idempotency_key,
         order_id: order.order_id,
+        run_id: order.run_id,
         product_id: order.product_id,
         kind: order.kind,
       });
-      this.scheduleOrderWorker(order.order_id);
+      this.scheduleOrderWorker(order.idempotency_key);
     } else {
       this.log("info", "order.deduplicated", {
+        idempotency_key: order.idempotency_key,
         order_id: order.order_id,
+        run_id: order.run_id,
         product_id: order.product_id,
       });
     }
@@ -224,10 +329,14 @@ export class ContractHandlers {
   deliver(rawInput: unknown): DeliverResponse {
     const input = DeliverInputSchema.parse(rawInput);
 
-    const cached = this.store.getDelivery(input.request_id);
+    const baseKey = `${input.product_id ?? ""}:${input.request_id}`;
+    const deliveryKey = input.run_id ? `${input.run_id}:${baseKey}` : baseKey;
+
+    const cached = this.store.getDelivery(deliveryKey);
     if (cached !== undefined) {
       const response = cached as DeliverResponse;
       this.log("info", "deliver.response", {
+        idempotency_key: deliveryKey,
         request_id: input.request_id,
         cached: true,
         response,
@@ -240,9 +349,15 @@ export class ContractHandlers {
       : undefined;
 
     const response = this.routeToActiveApp(input, order);
-    this.store.saveDelivery(input.request_id, input.order_id ?? null, response);
+    this.store.saveDelivery(
+      deliveryKey,
+      input.request_id,
+      input.order_id ?? null,
+      response,
+    );
 
     this.log("info", "deliver.response", {
+      idempotency_key: deliveryKey,
       request_id: input.request_id,
       cached: false,
       response,
@@ -305,22 +420,126 @@ export class ContractHandlers {
     this.pendingWorkers.clear();
   }
 
-  private scheduleOrderWorker(orderId: string): void {
+  private scheduleOrderWorker(idempotencyKey: string): void {
     const timer = setTimeout(() => {
       this.pendingWorkers.delete(timer);
-      try {
-        this.store.updateOrderStatus(orderId, "live", "active");
-        this.log("info", "order.worker_live", { order_id: orderId });
-      } catch (err) {
-        this.log("error", "order.worker_failed", {
-          order_id: orderId,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
+      void this.runOrderWorker(idempotencyKey);
     }, 10);
 
     timer.unref();
     this.pendingWorkers.add(timer);
+  }
+
+  private async runOrderWorker(idempotencyKey: string): Promise<void> {
+    const order = this.store.getOrderByKey(idempotencyKey);
+    if (!order) {
+      return;
+    }
+    const orderId = order.order_id;
+
+    if (order.kind !== "new_product") {
+      this.store.updateOrderStatusByKey(idempotencyKey, "live", "active");
+      this.log("info", "order.worker_live", { order_id: orderId, kind: order.kind });
+      return;
+    }
+
+    let worldClient: WorldClientLike | null = null;
+    try {
+      this.store.updateOrderStatusByKey(idempotencyKey, "discovering", "world_discovery");
+      this.log("info", "order.worker_stage", { order_id: orderId, state: "discovering" });
+
+      const hasWorldConfig =
+        typeof order.world.mcp_url === "string" &&
+        order.world.mcp_url.length > 0 &&
+        (typeof order.world.factory_token === "string" ||
+          typeof order.world.app_token === "string" ||
+          typeof order.world.token === "string");
+
+      let worldView: unknown = null;
+      const peopleAnswers: Record<string, AskPersonResult | { persona_id: string; error: string }> = {};
+
+      if (hasWorldConfig) {
+        worldClient = this.worldClientFactory(order.world, this.log);
+        worldView = await worldClient.view();
+
+        const personaIds = extractPersonaIds(worldView);
+        this.log("info", "order.view_personas", {
+          order_id: orderId,
+          persona_ids: personaIds,
+        });
+
+        for (const personaId of personaIds) {
+          try {
+            peopleAnswers[personaId] = await worldClient.askPerson(
+              personaId,
+              DEFAULT_DISCOVERY_QUESTION,
+            );
+          } catch (err) {
+            const errorMessage = err instanceof Error ? err.message : String(err);
+            this.log("error", "order.ask_person_failed", {
+              order_id: orderId,
+              persona_id: personaId,
+              error: errorMessage,
+            });
+            peopleAnswers[personaId] = {
+              persona_id: personaId,
+              error: errorMessage,
+            };
+          }
+        }
+      } else {
+        this.log("warn", "order.worker_no_world_config", { order_id: orderId });
+      }
+
+      this.store.updateOrderStatusByKey(idempotencyKey, "building", "writing_mold");
+      this.log("info", "order.worker_stage", { order_id: orderId, state: "building" });
+
+      const mold = {
+        order_id: order.order_id,
+        product_id: order.product_id,
+        version: "1.0.0",
+        discovered_at: new Date().toISOString(),
+        world_view: worldView,
+        people: peopleAnswers,
+      };
+
+      mkdirSync(dirname(this.moldPath), { recursive: true });
+      writeFileSync(this.moldPath, `${JSON.stringify(mold, null, 2)}\n`, "utf8");
+      this.log("info", "order.mold_saved", {
+        order_id: orderId,
+        mold_path: this.moldPath,
+      });
+
+      this.store.updateOrderStatusByKey(idempotencyKey, "testing", "verifying_mold");
+      this.log("info", "order.worker_stage", { order_id: orderId, state: "testing" });
+
+      this.store.updateOrderStatusByKey(idempotencyKey, "deploying", "mark_build_complete");
+      this.log("info", "order.worker_stage", { order_id: orderId, state: "deploying" });
+
+      if (worldClient) {
+        await worldClient.markBuildComplete(order.order_id, {
+          version: "1.0.0",
+          product_id: order.product_id,
+        });
+      }
+
+      this.store.updateOrderStatusByKey(idempotencyKey, "live", "active", "1.0.0");
+      this.log("info", "order.worker_live", {
+        order_id: orderId,
+        kind: order.kind,
+        release: "1.0.0",
+      });
+    } catch (err) {
+      this.store.updateOrderStatusByKey(idempotencyKey, "failed", "worker_error");
+      this.log("error", "order.worker_failed", {
+        order_id: orderId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (worldClient) {
+        await worldClient.close();
+      }
+    }
   }
 
   private routeToActiveApp(
