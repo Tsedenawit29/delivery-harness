@@ -1,0 +1,553 @@
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { ContractHandlers, type LoggerFn } from "../contract/handlers.js";
+
+export const MAX_REPLY_BYTES = 64 * 1024; // 64 KiB
+const DEFAULT_WAIT_S = 20;
+const INITIAL_BACKOFF_MS = 1_000;
+const MAX_BACKOFF_MS = 30_000;
+
+export type RelayItemKind = "health" | "call" | "webhook" | "probe";
+
+export interface RelayInboxItem {
+  message_id: string;
+  kind: RelayItemKind | string;
+  method?: string;
+  tool?: string;
+  name?: string;
+  params?: unknown;
+  arguments?: unknown;
+  args?: unknown;
+  payload?: unknown;
+  body?: unknown;
+  [key: string]: unknown;
+}
+
+export interface RelayClientConfig {
+  relayUrl: string;
+  relayKey: string;
+  waitSeconds?: number;
+  log?: LoggerFn;
+}
+
+const defaultLogger: LoggerFn = (level, event, data) => {
+  process.stderr.write(
+    `${JSON.stringify({ ts: new Date().toISOString(), level, event, ...data })}\n`,
+  );
+};
+
+/**
+ * Extracts a parsed JSON value from an MCP `CallToolResult`.
+ */
+export function parseToolResultPayload(result: unknown): unknown {
+  if (!result || typeof result !== "object") {
+    return result;
+  }
+
+  const record = result as Record<string, unknown>;
+  if (record.structuredContent !== undefined) {
+    return record.structuredContent;
+  }
+
+  if (Array.isArray(record.content)) {
+    for (const block of record.content) {
+      if (
+        block &&
+        typeof block === "object" &&
+        (block as Record<string, unknown>).type === "text" &&
+        typeof (block as Record<string, unknown>).text === "string"
+      ) {
+        const text = (block as Record<string, unknown>).text as string;
+        if (!text.trim()) {
+          continue;
+        }
+        try {
+          return JSON.parse(text) as unknown;
+        } catch {
+          return text;
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Normalizes the response of `endpoint_inbox_next` into a `RelayInboxItem` or `null` when empty.
+ */
+export function extractInboxItem(rawResult: unknown): RelayInboxItem | null {
+  const payload = parseToolResultPayload(rawResult);
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+
+  const record = payload as Record<string, unknown>;
+  if (record.empty === true || record.item === null || record.message === null) {
+    return null;
+  }
+
+  const candidate =
+    record.item && typeof record.item === "object"
+      ? (record.item as Record<string, unknown>)
+      : record.message && typeof record.message === "object"
+        ? (record.message as Record<string, unknown>)
+        : record;
+
+  const messageId =
+    typeof candidate.message_id === "string"
+      ? candidate.message_id
+      : typeof candidate.id === "string"
+        ? candidate.id
+        : typeof candidate.messageId === "string"
+          ? candidate.messageId
+          : null;
+
+  const kind = typeof candidate.kind === "string" ? candidate.kind : null;
+
+  if (!messageId || !kind) {
+    return null;
+  }
+
+  return {
+    ...candidate,
+    message_id: messageId,
+    kind,
+  };
+}
+
+/**
+ * Ensures the serialized JSON representation of `payload` stays strictly under `maxBytes` (64 KiB).
+ */
+export function truncateReplyPayload<T>(payload: T, maxBytes: number = MAX_REPLY_BYTES): T | Record<string, unknown> {
+  const serialized = JSON.stringify(payload);
+  if (Buffer.byteLength(serialized, "utf8") < maxBytes) {
+    return payload;
+  }
+
+  const budget = Math.max(256, maxBytes - 512);
+  const preview = serialized.slice(0, budget);
+  return {
+    truncated: true,
+    original_bytes: Buffer.byteLength(serialized, "utf8"),
+    preview,
+  };
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export type JsonSchema = {
+  type?: string | string[];
+  properties?: Record<string, JsonSchema>;
+  required?: string[];
+  enum?: unknown[];
+  anyOf?: JsonSchema[];
+  oneOf?: JsonSchema[];
+  [key: string]: unknown;
+};
+
+function schemaExpectsString(prop: JsonSchema | undefined): boolean {
+  if (!prop) {
+    return false;
+  }
+  if (prop.type === "string") {
+    return true;
+  }
+  if (Array.isArray(prop.type) && prop.type.includes("string") && !prop.type.includes("object")) {
+    return true;
+  }
+  const variants = [...(prop.anyOf ?? []), ...(prop.oneOf ?? [])];
+  if (variants.length > 0) {
+    const hasString = variants.some((v) => v.type === "string");
+    const hasObject = variants.some((v) => v.type === "object");
+    return hasString && !hasObject;
+  }
+  return false;
+}
+
+/**
+ * Builds arguments for `endpoint_reply` matching the `inputSchema` returned by `listTools()`.
+ */
+export function buildReplyArgs(
+  schema: JsonSchema | undefined,
+  params: {
+    messageId: string;
+    ok: boolean;
+    payload: unknown;
+    error?: string;
+  },
+): Record<string, unknown> {
+  const props = schema?.properties;
+  if (!props) {
+    if (params.ok) {
+      return {
+        message_id: params.messageId,
+        ok: true,
+        result: params.payload as Record<string, unknown>,
+      };
+    }
+    return {
+      message_id: params.messageId,
+      ok: false,
+      error: params.error ?? "Unknown error",
+    };
+  }
+
+  const args: Record<string, unknown> = {};
+
+  // 1. Message identifier
+  const idKey = ["message_id", "messageId", "id"].find((k) => k in props) ?? "message_id";
+  args[idKey] = params.messageId;
+
+  // 2. Status / boolean indicator
+  if ("ok" in props) {
+    args.ok = params.ok;
+  } else if ("success" in props) {
+    args.success = params.ok;
+  } else if ("status" in props) {
+    const statusEnum = props.status?.enum;
+    if (Array.isArray(statusEnum)) {
+      const okChoice = statusEnum.find((v) => v === "ok" || v === "success" || v === "completed");
+      const errChoice = statusEnum.find((v) => v === "error" || v === "failed");
+      args.status = params.ok ? (okChoice ?? "ok") : (errChoice ?? "error");
+    } else {
+      args.status = params.ok ? "ok" : "error";
+    }
+  }
+
+  // 3. Output / result / body field
+  const outputKey = ["output", "result", "body", "payload", "data", "response"].find(
+    (k) => k in props,
+  );
+  const errorKey = ["error", "err", "error_message"].find((k) => k in props);
+
+  if (params.ok) {
+    if (outputKey) {
+      const val = params.payload;
+      args[outputKey] = schemaExpectsString(props[outputKey])
+        ? typeof val === "string"
+          ? val
+          : JSON.stringify(val)
+        : val;
+    }
+  } else {
+    const errText = params.error ?? "Unknown error";
+    if (errorKey) {
+      args[errorKey] = schemaExpectsString(props[errorKey]) || props[errorKey]?.type !== "object"
+        ? errText
+        : { message: errText };
+    }
+    const required = schema?.required ?? [];
+    if (outputKey && (required.includes(outputKey) || !errorKey)) {
+      const errPayload = { error: errText };
+      args[outputKey] = schemaExpectsString(props[outputKey])
+        ? JSON.stringify(errPayload)
+        : errPayload;
+    }
+  }
+
+  return args;
+}
+
+export class RelayClient {
+  private readonly relayUrl: string;
+  private readonly relayKey: string;
+  private readonly waitSeconds: number;
+  private readonly handlers: ContractHandlers;
+  private readonly log: LoggerFn;
+
+  private client: Client | null = null;
+  private transport: StreamableHTTPClientTransport | null = null;
+  private abortController: AbortController | null = null;
+  private replySchema: JsonSchema | undefined = undefined;
+
+  constructor(config: RelayClientConfig, handlers: ContractHandlers) {
+    this.relayUrl = config.relayUrl;
+    this.relayKey = config.relayKey;
+    this.waitSeconds = config.waitSeconds ?? DEFAULT_WAIT_S;
+    this.handlers = handlers;
+    this.log = config.log ?? defaultLogger;
+  }
+
+  async connect(): Promise<void> {
+    await this.disconnect();
+
+    const transport = new StreamableHTTPClientTransport(new URL(this.relayUrl), {
+      requestInit: {
+        headers: {
+          Authorization: `Bearer ${this.relayKey}`,
+        },
+      },
+    });
+
+    const client = new Client({
+      name: "verified-delivery-harness",
+      version: "0.1.0",
+    });
+
+    await client.connect(transport);
+    this.transport = transport;
+    this.client = client;
+
+    this.log("info", "relay.connected", { relay_url: this.relayUrl });
+
+    const { tools } = await client.listTools();
+    const targetTools = new Set([
+      "endpoint_inbox_next",
+      "endpoint_inbox_ack",
+      "endpoint_reply",
+    ]);
+    const schemas: Record<string, unknown> = {};
+    for (const tool of tools) {
+      if (targetTools.has(tool.name)) {
+        schemas[tool.name] = tool.inputSchema;
+      }
+    }
+    this.replySchema = schemas.endpoint_reply as JsonSchema | undefined;
+
+    this.log("info", "relay.tool_schemas", { schemas });
+  }
+
+  async disconnect(): Promise<void> {
+    if (this.transport) {
+      try {
+        await this.transport.close();
+      } catch {
+        // Ignore close errors during teardown/reconnect
+      }
+      this.transport = null;
+    }
+    this.client = null;
+  }
+
+  stop(): void {
+    this.abortController?.abort();
+  }
+
+  async runLoop(): Promise<void> {
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
+    let backoffMs = INITIAL_BACKOFF_MS;
+
+    while (!signal.aborted) {
+      try {
+        if (!this.client) {
+          await this.connect();
+        }
+
+        const nextRaw = await this.client!.callTool({
+          name: "endpoint_inbox_next",
+          arguments: { wait_s: this.waitSeconds },
+        });
+
+        backoffMs = INITIAL_BACKOFF_MS;
+
+        const item = extractInboxItem(nextRaw);
+        if (!item) {
+          continue;
+        }
+
+        this.log("info", "relay.inbox_item", {
+          raw: nextRaw,
+          parsed_item: item,
+        });
+
+        const ackArgs = { message_id: item.message_id };
+        this.log("info", "relay.ack_request", {
+          tool: "endpoint_inbox_ack",
+          arguments: ackArgs,
+        });
+
+        const ackRes = await this.client!.callTool({
+          name: "endpoint_inbox_ack",
+          arguments: ackArgs,
+        });
+
+        this.log("info", "relay.ack_response", {
+          message_id: item.message_id,
+          isError: Boolean(ackRes.isError),
+          content: ackRes.content,
+          raw: ackRes,
+        });
+
+        if (ackRes.isError) {
+          this.log("error", "relay.ack_error", {
+            message_id: item.message_id,
+            isError: true,
+            content: ackRes.content,
+          });
+        }
+
+        await this.handleAndReply(item);
+      } catch (err) {
+        if (signal.aborted) {
+          break;
+        }
+
+        this.log("error", "relay.loop_error", {
+          error: err instanceof Error ? err.message : String(err),
+          backoff_ms: backoffMs,
+        });
+
+        await this.disconnect();
+        await sleep(backoffMs, signal);
+        backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
+      }
+    }
+
+    await this.disconnect();
+  }
+
+  async handleItem(item: RelayInboxItem): Promise<unknown> {
+    switch (item.kind) {
+      case "health":
+      case "probe":
+        return {
+          ok: true,
+          status: "healthy",
+          ...this.handlers.describe(),
+        };
+
+      case "webhook": {
+        const payload = item.payload ?? item.body ?? item.params ?? item.arguments ?? item;
+        return this.handlers.webhook(payload);
+      }
+
+      case "call": {
+        const method = item.method ?? item.tool ?? item.name;
+        const args = item.params ?? item.arguments ?? item.args ?? item.payload ?? {};
+
+        switch (method) {
+          case "describe":
+            return this.handlers.describe();
+          case "submit_order":
+            return this.handlers.submitOrder(args);
+          case "order_status":
+            return this.handlers.orderStatus(args);
+          case "deliver":
+            return this.handlers.deliver(args);
+          case "webhook":
+            return this.handlers.webhook(args);
+          default:
+            throw new Error(`Unsupported contract method: ${String(method)}`);
+        }
+      }
+
+      default:
+        throw new Error(`Unsupported relay item kind: ${item.kind}`);
+    }
+  }
+
+  private async handleAndReply(item: RelayInboxItem): Promise<void> {
+    if (!this.client) {
+      throw new Error("Relay client is not connected");
+    }
+
+    try {
+      const result = await this.handleItem(item);
+      const boundedResult = truncateReplyPayload(result, MAX_REPLY_BYTES);
+      const replyArgs = buildReplyArgs(this.replySchema, {
+        messageId: item.message_id,
+        ok: true,
+        payload: boundedResult,
+      });
+
+      this.log("info", "relay.reply_request", {
+        tool: "endpoint_reply",
+        arguments: replyArgs,
+      });
+
+      const replyRes = await this.client.callTool({
+        name: "endpoint_reply",
+        arguments: replyArgs,
+      });
+
+      this.log("info", "relay.reply_response", {
+        message_id: item.message_id,
+        isError: Boolean(replyRes.isError),
+        content: replyRes.content,
+        raw: replyRes,
+      });
+
+      if (replyRes.isError) {
+        this.log("error", "relay.reply_error", {
+          message_id: item.message_id,
+          kind: item.kind,
+          isError: true,
+          content: replyRes.content,
+        });
+      } else {
+        this.log("info", "relay.replied", {
+          message_id: item.message_id,
+          kind: item.kind,
+          ok: true,
+        });
+      }
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      const boundedError = truncateReplyPayload({ error: errorMessage }, MAX_REPLY_BYTES);
+      const errText =
+        typeof boundedError === "object" && boundedError !== null && "error" in boundedError
+          ? String((boundedError as { error: unknown }).error)
+          : errorMessage;
+
+      const replyArgs = buildReplyArgs(this.replySchema, {
+        messageId: item.message_id,
+        ok: false,
+        payload: boundedError,
+        error: errText,
+      });
+
+      this.log("info", "relay.reply_request", {
+        tool: "endpoint_reply",
+        arguments: replyArgs,
+      });
+
+      const replyRes = await this.client.callTool({
+        name: "endpoint_reply",
+        arguments: replyArgs,
+      });
+
+      this.log("info", "relay.reply_response", {
+        message_id: item.message_id,
+        isError: Boolean(replyRes.isError),
+        content: replyRes.content,
+        raw: replyRes,
+      });
+
+      if (replyRes.isError) {
+        this.log("error", "relay.reply_error", {
+          message_id: item.message_id,
+          kind: item.kind,
+          isError: true,
+          content: replyRes.content,
+        });
+      } else {
+        this.log("warn", "relay.replied_error", {
+          message_id: item.message_id,
+          kind: item.kind,
+          error: errorMessage,
+        });
+      }
+    }
+  }
+}
+
