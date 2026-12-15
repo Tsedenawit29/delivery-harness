@@ -10,6 +10,7 @@ export interface WorldConfig {
 }
 
 export interface OrderRecord {
+  idempotency_key: string;
   order_id: string;
   run_id: string | null;
   kind: string;
@@ -57,23 +58,91 @@ export class HarnessStore {
     this.migrate();
   }
 
+  private hasColumn(table: string, column: string): boolean {
+    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+      name: string;
+    }>;
+    return rows.some((row) => row.name === column);
+  }
+
   private migrate(): void {
+    const ordersExists =
+      this.db
+        .prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='orders'`)
+        .get() !== undefined;
+
+    if (ordersExists && !this.hasColumn("orders", "idempotency_key")) {
+      this.db.exec(`
+        ALTER TABLE orders RENAME TO orders_legacy;
+        CREATE TABLE orders (
+          idempotency_key TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL,
+          run_id TEXT,
+          kind TEXT NOT NULL,
+          product_id TEXT NOT NULL,
+          state TEXT NOT NULL,
+          stage TEXT NOT NULL DEFAULT 'queued',
+          world_json TEXT NOT NULL DEFAULT '{}',
+          release_version TEXT NOT NULL DEFAULT '0.1.0',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO orders (
+          idempotency_key, order_id, run_id, kind, product_id, state, stage,
+          world_json, release_version, created_at, updated_at
+        )
+        SELECT
+          COALESCE(run_id, '') || ':' || order_id,
+          order_id, run_id, kind, product_id, state, stage,
+          world_json, release_version, created_at, updated_at
+        FROM orders_legacy;
+        DROP TABLE orders_legacy;
+      `);
+    }
+
+    const deliveriesExists =
+      this.db
+        .prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='deliveries'`)
+        .get() !== undefined;
+
+    if (deliveriesExists && !this.hasColumn("deliveries", "idempotency_key")) {
+      this.db.exec(`
+        ALTER TABLE deliveries RENAME TO deliveries_legacy;
+        CREATE TABLE deliveries (
+          idempotency_key TEXT PRIMARY KEY,
+          request_id TEXT NOT NULL,
+          order_id TEXT,
+          response_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO deliveries (idempotency_key, request_id, order_id, response_json, created_at)
+        SELECT ':' || request_id, request_id, order_id, response_json, created_at
+        FROM deliveries_legacy;
+        DROP TABLE deliveries_legacy;
+      `);
+    }
+
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS orders (
-        order_id TEXT PRIMARY KEY,
+        idempotency_key TEXT PRIMARY KEY,
+        order_id TEXT NOT NULL,
         run_id TEXT,
         kind TEXT NOT NULL,
         product_id TEXT NOT NULL,
         state TEXT NOT NULL,
-        stage TEXT NOT NULL DEFAULT 'accepted',
+        stage TEXT NOT NULL DEFAULT 'queued',
         world_json TEXT NOT NULL DEFAULT '{}',
         release_version TEXT NOT NULL DEFAULT '0.1.0',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
 
+      CREATE INDEX IF NOT EXISTS idx_orders_order_id_created
+        ON orders(order_id, created_at DESC);
+
       CREATE TABLE IF NOT EXISTS deliveries (
-        request_id TEXT PRIMARY KEY,
+        idempotency_key TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL,
         order_id TEXT,
         response_json TEXT NOT NULL,
         created_at TEXT NOT NULL
@@ -93,31 +162,21 @@ export class HarnessStore {
     `);
   }
 
-  getOrder(orderId: string): OrderRecord | undefined {
-    const stmt = this.db.prepare(
-      `SELECT order_id, run_id, kind, product_id, state, stage, world_json, release_version, created_at, updated_at
-       FROM orders WHERE order_id = ?`,
-    );
-    const row = stmt.get(orderId) as
-      | {
-          order_id: string;
-          run_id: string | null;
-          kind: string;
-          product_id: string;
-          state: string;
-          stage: string;
-          world_json: string;
-          release_version: string;
-          created_at: string;
-          updated_at: string;
-        }
-      | undefined;
-
-    if (!row) {
-      return undefined;
-    }
-
+  private mapOrderRow(row: {
+    idempotency_key: string;
+    order_id: string;
+    run_id: string | null;
+    kind: string;
+    product_id: string;
+    state: string;
+    stage: string;
+    world_json: string;
+    release_version: string;
+    created_at: string;
+    updated_at: string;
+  }): OrderRecord {
     return {
+      idempotency_key: row.idempotency_key,
       order_id: row.order_id,
       run_id: row.run_id,
       kind: row.kind,
@@ -131,29 +190,54 @@ export class HarnessStore {
     };
   }
 
+  getOrderByKey(idempotencyKey: string): OrderRecord | undefined {
+    const stmt = this.db.prepare(
+      `SELECT idempotency_key, order_id, run_id, kind, product_id, state, stage, world_json, release_version, created_at, updated_at
+       FROM orders WHERE idempotency_key = ?`,
+    );
+    const row = stmt.get(idempotencyKey) as Parameters<HarnessStore["mapOrderRow"]>[0] | undefined;
+    return row ? this.mapOrderRow(row) : undefined;
+  }
+
   /**
-   * Inserts an order if `order_id` does not already exist.
+   * Returns the most recent order matching `orderId`.
+   */
+  getOrder(orderId: string): OrderRecord | undefined {
+    const stmt = this.db.prepare(
+      `SELECT idempotency_key, order_id, run_id, kind, product_id, state, stage, world_json, release_version, created_at, updated_at
+       FROM orders WHERE order_id = ?
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 1`,
+    );
+    const row = stmt.get(orderId) as Parameters<HarnessStore["mapOrderRow"]>[0] | undefined;
+    return row ? this.mapOrderRow(row) : undefined;
+  }
+
+  /**
+   * Inserts an order if `idempotency_key` (`${run_id}:${order_id}`) does not already exist.
    * Returns `{ created: true, order }` when inserted, or `{ created: false, order }` on duplicate.
    */
   createOrderIfAbsent(input: NewOrderInput): { created: boolean; order: OrderRecord } {
-    const existing = this.getOrder(input.order_id);
+    const idempotencyKey = `${input.run_id ?? ""}:${input.order_id}`;
+    const existing = this.getOrderByKey(idempotencyKey);
     if (existing) {
       return { created: false, order: existing };
     }
 
     const now = new Date().toISOString();
-    const state = input.state ?? "accepted";
+    const state = input.state ?? "queued";
     const stage = input.stage ?? "queued";
     const releaseVersion = input.release_version ?? "0.1.0";
     const worldJson = JSON.stringify(input.world ?? {});
 
     const stmt = this.db.prepare(
       `INSERT OR IGNORE INTO orders
-       (order_id, run_id, kind, product_id, state, stage, world_json, release_version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (idempotency_key, order_id, run_id, kind, product_id, state, stage, world_json, release_version, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
 
     const result = stmt.run(
+      idempotencyKey,
       input.order_id,
       input.run_id ?? null,
       input.kind,
@@ -166,12 +250,34 @@ export class HarnessStore {
       now,
     );
 
-    const order = this.getOrder(input.order_id);
+    const order = this.getOrderByKey(idempotencyKey);
     if (!order) {
-      throw new Error(`Failed to load order after insert: ${input.order_id}`);
+      throw new Error(`Failed to load order after insert: ${idempotencyKey}`);
     }
 
     return { created: Number(result.changes) > 0, order };
+  }
+
+  updateOrderStatusByKey(
+    idempotencyKey: string,
+    state: string,
+    stage: string,
+    releaseVersion?: string,
+  ): boolean {
+    const now = new Date().toISOString();
+    if (releaseVersion !== undefined) {
+      const stmt = this.db.prepare(
+        `UPDATE orders SET state = ?, stage = ?, release_version = ?, updated_at = ? WHERE idempotency_key = ?`,
+      );
+      const res = stmt.run(state, stage, releaseVersion, now, idempotencyKey);
+      return Number(res.changes) > 0;
+    }
+
+    const stmt = this.db.prepare(
+      `UPDATE orders SET state = ?, stage = ?, updated_at = ? WHERE idempotency_key = ?`,
+    );
+    const res = stmt.run(state, stage, now, idempotencyKey);
+    return Number(res.changes) > 0;
   }
 
   updateOrderStatus(
@@ -180,40 +286,41 @@ export class HarnessStore {
     stage: string,
     releaseVersion?: string,
   ): boolean {
-    const now = new Date().toISOString();
-    if (releaseVersion !== undefined) {
-      const stmt = this.db.prepare(
-        `UPDATE orders SET state = ?, stage = ?, release_version = ?, updated_at = ? WHERE order_id = ?`,
-      );
-      const res = stmt.run(state, stage, releaseVersion, now, orderId);
-      return Number(res.changes) > 0;
+    const latest = this.getOrder(orderId);
+    if (!latest) {
+      return false;
     }
-
-    const stmt = this.db.prepare(
-      `UPDATE orders SET state = ?, stage = ?, updated_at = ? WHERE order_id = ?`,
+    return this.updateOrderStatusByKey(
+      latest.idempotency_key,
+      state,
+      stage,
+      releaseVersion,
     );
-    const res = stmt.run(state, stage, now, orderId);
-    return Number(res.changes) > 0;
   }
 
-  getDelivery(requestId: string): unknown | undefined {
+  getDelivery(idempotencyKey: string): unknown | undefined {
     const stmt = this.db.prepare(
-      `SELECT response_json FROM deliveries WHERE request_id = ?`,
+      `SELECT response_json FROM deliveries WHERE idempotency_key = ?`,
     );
-    const row = stmt.get(requestId) as { response_json: string } | undefined;
+    const row = stmt.get(idempotencyKey) as { response_json: string } | undefined;
     if (!row) {
       return undefined;
     }
     return JSON.parse(row.response_json) as unknown;
   }
 
-  saveDelivery(requestId: string, orderId: string | null, response: unknown): void {
+  saveDelivery(
+    idempotencyKey: string,
+    requestId: string,
+    orderId: string | null,
+    response: unknown,
+  ): void {
     const now = new Date().toISOString();
     const stmt = this.db.prepare(
-      `INSERT OR IGNORE INTO deliveries (request_id, order_id, response_json, created_at)
-       VALUES (?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO deliveries (idempotency_key, request_id, order_id, response_json, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
     );
-    stmt.run(requestId, orderId, JSON.stringify(response), now);
+    stmt.run(idempotencyKey, requestId, orderId, JSON.stringify(response), now);
   }
 
   hasWebhook(webhookId: string, eventId?: string | null): boolean {

@@ -18,9 +18,15 @@ export interface WorldClientConfig {
 }
 
 export interface AskPersonResult {
-  person: string;
+  persona_id: string;
   question: string;
   answer: unknown;
+}
+
+export interface ReleaseInfo {
+  version: string;
+  product_id?: string;
+  notes?: string;
 }
 
 const defaultLogger: LoggerFn = (level, event, data) => {
@@ -100,6 +106,21 @@ export class WorldClient {
     this.client = client;
 
     this.log("info", "world.connected", { mcp_url: this.mcpUrl });
+
+    const { tools } = await client.listTools();
+    const targetTools = new Set([
+      "view",
+      "ask_person",
+      "mark_build_complete",
+      "report_change_live",
+    ]);
+    const schemas: Record<string, unknown> = {};
+    for (const tool of tools) {
+      if (targetTools.has(tool.name)) {
+        schemas[tool.name] = tool.inputSchema;
+      }
+    }
+    this.log("info", "world.tool_schemas", { schemas });
   }
 
   async close(): Promise<void> {
@@ -169,36 +190,41 @@ export class WorldClient {
     return this.callScenarioTool<T>("view", args);
   }
 
-  async askPerson(
-    person: string,
-    question: string,
-    extra: Record<string, unknown> = {},
-  ): Promise<AskPersonResult> {
+  async askPerson(personaId: string, question: string): Promise<AskPersonResult> {
     const answer = await this.callScenarioTool("ask_person", {
-      person,
+      persona_id: personaId,
       question,
-      ...extra,
     });
-    return { person, question, answer };
+    return { persona_id: personaId, question, answer };
   }
 
   async markBuildComplete<T = unknown>(
-    version: string,
-    extra: Record<string, unknown> = {},
+    orderId: string,
+    release: ReleaseInfo,
   ): Promise<T> {
+    const cleanRelease: ReleaseInfo = {
+      version: release.version,
+    };
+    if (typeof release.product_id === "string" && release.product_id.length > 0) {
+      cleanRelease.product_id = release.product_id;
+    }
+    if (typeof release.notes === "string" && release.notes.length > 0) {
+      cleanRelease.notes = release.notes;
+    }
+
     return this.callScenarioTool<T>("mark_build_complete", {
-      version,
-      ...extra,
+      order_id: orderId,
+      release: cleanRelease,
     });
   }
 
   async reportChangeLive<T = unknown>(
+    orderId: string,
     version: string,
-    extra: Record<string, unknown> = {},
   ): Promise<T> {
     return this.callScenarioTool<T>("report_change_live", {
+      order_id: orderId,
       version,
-      ...extra,
     });
   }
 

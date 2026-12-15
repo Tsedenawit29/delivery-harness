@@ -41,6 +41,85 @@ describe("WorldClient", () => {
     expect(callTool).toHaveBeenCalledTimes(3);
   });
 
+  it("askPerson sends exact persona_id and question keys without extra fields", async () => {
+    const client = new WorldClient({
+      mcpUrl: "https://world.test/mcp",
+      token: "factory_tok",
+      log: noopLog,
+    });
+
+    const callTool = vi.fn().mockResolvedValue({
+      content: [{ type: "text", text: JSON.stringify({ reply: "Refunds require receipt" }) }],
+    });
+    (client as unknown as { client: { callTool: typeof callTool } }).client = { callTool };
+
+    const result = await client.askPerson("persona_rosa_1", "What are the rules?");
+    expect(callTool).toHaveBeenCalledWith({
+      name: "ask_person",
+      arguments: {
+        persona_id: "persona_rosa_1",
+        question: "What are the rules?",
+      },
+    });
+    expect(result).toEqual({
+      persona_id: "persona_rosa_1",
+      question: "What are the rules?",
+      answer: { reply: "Refunds require receipt" },
+    });
+  });
+
+  it("markBuildComplete sends exact order_id and release object", async () => {
+    const client = new WorldClient({
+      mcpUrl: "https://world.test/mcp",
+      token: "factory_tok",
+      log: noopLog,
+    });
+
+    const callTool = vi.fn().mockResolvedValue({
+      content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+    });
+    (client as unknown as { client: { callTool: typeof callTool } }).client = { callTool };
+
+    await client.markBuildComplete("check-order-1", {
+      version: "1.0.0",
+      product_id: "new_product",
+    });
+
+    expect(callTool).toHaveBeenCalledWith({
+      name: "mark_build_complete",
+      arguments: {
+        order_id: "check-order-1",
+        release: {
+          version: "1.0.0",
+          product_id: "new_product",
+        },
+      },
+    });
+  });
+
+  it("reportChangeLive sends strictly order_id and version with no extra keys", async () => {
+    const client = new WorldClient({
+      mcpUrl: "https://world.test/mcp",
+      token: "factory_tok",
+      log: noopLog,
+    });
+
+    const callTool = vi.fn().mockResolvedValue({
+      content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+    });
+    (client as unknown as { client: { callTool: typeof callTool } }).client = { callTool };
+
+    await client.reportChangeLive("check-order-2", "2.0.0");
+
+    expect(callTool).toHaveBeenCalledWith({
+      name: "report_change_live",
+      arguments: {
+        order_id: "check-order-2",
+        version: "2.0.0",
+      },
+    });
+  });
+
   it("createWorldClient accepts either factory_token or app_token", () => {
     const fromFactory = createWorldClient(
       { mcp_url: "https://world.test/mcp", factory_token: "f-tok" },
