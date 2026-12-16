@@ -301,13 +301,18 @@ describe("ContractHandlers (Factory contract v1)", () => {
       if (name === "helpdesk_get_ticket") {
         return {
           ok: true,
-          data: { ticket_id: "CK-1", order_id: "check-ord-99", subject: "Refund me" },
+          data: {
+            ticket_id: "CK-1",
+            order_id: "check-ord-99",
+            subject: "Refund me",
+            text: "Please refund $45.00 for order check-ord-99.",
+          },
         };
       }
       if (name === "payments_get") {
         return {
           ok: true,
-          data: { order_id: "check-ord-99", amount: 4_500 },
+          data: { order_id: "check-ord-99", paid_minor: 5_000 },
         };
       }
       return { ok: true, data: {} };
@@ -402,6 +407,191 @@ describe("ContractHandlers (Factory contract v1)", () => {
         channel: "approvals",
         text: expect.stringContaining("CK-2"),
         idempotency_key: "teamchat:CK-2",
+      });
+    } finally {
+      contractHandlers.dispose();
+    }
+  });
+
+  it("handles placeholder non-URL world.mcp_url in Check contract without crashing workers", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "harness-check-"));
+    const checkHandlers = new ContractHandlers(store, noopLog, {
+      moldPath: join(tempDir, "mold.json"),
+    });
+
+    try {
+      checkHandlers.submitOrder({
+        run_id: "check-run_id",
+        order_id: "check-order_id",
+        client_name: "check-client_name",
+        kind: "new_product",
+        world: {
+          mcp_url: "check-mcp_url",
+          factory_token: "check-factory_token",
+          app_token: "check-app_token",
+        },
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(checkHandlers.orderStatus({ order_id: "check-order_id" })).toEqual({
+        state: "live",
+        stage: "active",
+        release: "1.0.0",
+      });
+
+      checkHandlers.submitOrder({
+        run_id: "check-run_id",
+        order_id: "check-order_id-change",
+        client_name: "check-client_name",
+        kind: "change",
+        product_id: "new_product",
+        request_text: "check-request_text",
+        world: {
+          mcp_url: "check-mcp_url",
+          factory_token: "check-factory_token",
+          app_token: "check-app_token",
+        },
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(checkHandlers.orderStatus({ order_id: "check-order_id-change" })).toEqual({
+        state: "live",
+        stage: "active",
+        release: "2.0.0",
+      });
+    } finally {
+      checkHandlers.dispose();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("unwraps Sim Hours { status: 'ok', response: ... } envelopes and refunds exact requested decimal amounts (10.00 and 5.00)", async () => {
+    const listTools = vi.fn().mockResolvedValue([
+      { name: "helpdesk_get_ticket" },
+      { name: "payments_get" },
+      { name: "payments_refund" },
+      { name: "teamchat_post" },
+      { name: "helpdesk_reply" },
+      { name: "helpdesk_set_status" },
+    ]);
+
+    const callScenarioTool = vi.fn().mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "helpdesk_get_ticket" && args.ticket_id === "CK-1") {
+        return {
+          status: "ok",
+          replayed: false,
+          response: {
+            merged_into: "",
+            replies: 0,
+            text: "Please refund order CKO-1, 10.00.",
+            ticket: {
+              id: "CK-1",
+              customer: "cust-cko-1",
+              order_id: "CKO-1",
+              text: "Please refund order CKO-1, 10.00.",
+              status: "open",
+            },
+            ticket_id: "CK-1",
+          },
+          tool: "helpdesk_get_ticket",
+        };
+      }
+      if (name === "helpdesk_get_ticket" && args.ticket_id === "CK-2") {
+        return {
+          status: "ok",
+          replayed: false,
+          response: {
+            merged_into: "",
+            replies: 0,
+            text: "Refund 5.00 on CKO-2 please.",
+            ticket: {
+              id: "CK-2",
+              customer: "cust-cko-2",
+              order_id: "CKO-2",
+              text: "Refund 5.00 on CKO-2 please.",
+              status: "open",
+            },
+            ticket_id: "CK-2",
+          },
+          tool: "helpdesk_get_ticket",
+        };
+      }
+      if (name === "payments_get") {
+        return {
+          status: "ok",
+          replayed: false,
+          response: {
+            credited: 0,
+            order_id: args.order_id,
+            paid: 1000,
+            refunded: 0,
+            remaining: 1000,
+          },
+          tool: "payments_get",
+        };
+      }
+      return { status: "ok", response: {} };
+    });
+
+    const contractHandlers = new ContractHandlers(store, noopLog, {
+      haldenWorldClientFactory: () => ({
+        listTools,
+        callScenarioTool,
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+    });
+
+    try {
+      contractHandlers.submitOrder({
+        run_id: "run-sim-env",
+        order_id: "check-order-1",
+        client_name: "Contract check shop",
+        kind: "new_product",
+        product_id: "new_product",
+        world: { mcp_url: "https://world.test/mcp", app_token: "app-tok" },
+      });
+
+      const res1 = await contractHandlers.deliver(
+        {
+          request_id: "CK-1",
+          product_id: "new_product",
+          payload: { order_id: "CKO-1", ticket_id: "CK-1" },
+        },
+        "run-sim-env",
+      );
+      expect(res1.status).toBe("handled");
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "CKO-1",
+        amount: 1000,
+        reason: "Contract check refund for CK-1",
+        idempotency_key: "refund:CK-1",
+      });
+
+      await contractHandlers.getRouter().promoteVersion("new_product", "2.0.0", {
+        returnWindowDays: 30,
+        holidayWindowDays: 45,
+        lateCreditBonusPct: 10,
+        approvalLimitCents: 25_000,
+        openedRestockingFeePct: 15,
+      });
+
+      const res2 = await contractHandlers.deliver(
+        {
+          request_id: "CK-2",
+          product_id: "new_product",
+          payload: { order_id: "CKO-2", ticket_id: "CK-2" },
+        },
+        "run-sim-env",
+      );
+      expect(res2.status).toBe("handled");
+      expect(res2.served_by_version).toBe("2.0.0");
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "CKO-2",
+        amount: 500,
+        reason: "Contract check refund for CK-2",
+        idempotency_key: "refund:CK-2",
       });
     } finally {
       contractHandlers.dispose();

@@ -1,6 +1,8 @@
 import {
+  extractRequestedAmountCents,
   getOrCreateRunWorldClient,
   normalizeWorldOrder,
+  runWithTicketDedup,
   toMinorUnitsCents,
   type HaldenWorldClient,
 } from "../apps/halden/handler.js";
@@ -52,153 +54,193 @@ export async function handleContractCheckDelivery(
 
   const dedupTarget = repeat_of ?? ticket_id;
   const dedupKey = `${run_id}:${dedupTarget}`;
-  const cached = store.getProcessedTicket(dedupKey);
-  if (cached !== undefined) {
-    const prev = cached as DeliverResponse;
-    log("info", "contract_check.ticket_deduplicated", {
-      ticket_key: dedupKey,
-      request_id,
-      ticket_id,
-      repeat_of: repeat_of ?? null,
-    });
-    return {
-      ...prev,
-      request_id,
-    };
-  }
 
-  const { client: worldClient, managed } = await getOrCreateRunWorldClient(
-    run_id,
-    world,
-    log,
-    params.worldClientFactory,
-  );
+  return runWithTicketDedup(dedupKey, request_id, store, log, async () => {
+    const { client: worldClient, managed } = await getOrCreateRunWorldClient(
+      run_id,
+      world,
+      log,
+      params.worldClientFactory,
+    );
 
-  try {
-    const tools = await worldClient.listTools();
-    const availableTools = new Set(tools.map((t) => t.name));
+    try {
+      const tools = await worldClient.listTools();
+      const availableTools = new Set(tools.map((t) => t.name));
 
-    // 1. Fetch authoritative ticket via helpdesk_get_ticket({ ticket_id })
-    let ticketRecord: Record<string, unknown> = {};
-    if (availableTools.has("helpdesk_get_ticket")) {
-      const rawTicket = await worldHelpdeskGetTicket(worldClient, ticket_id);
-      const unwrapped = unwrapWorldEnvelope<Record<string, unknown>>(
-        "helpdesk_get_ticket",
-        { ticket_id },
-        rawTicket,
-        log,
-      );
-      ticketRecord =
-        (unwrapped?.ticket as Record<string, unknown>) ?? unwrapped ?? {};
-    }
-
-    const resolvedOrderId =
-      (order_id && order_id.trim().length > 0 ? order_id.trim() : undefined) ??
-      (typeof ticketRecord.order_id === "string" && ticketRecord.order_id.trim().length > 0
-        ? ticketRecord.order_id.trim()
-        : undefined) ??
-      (typeof payload.order_id === "string" && payload.order_id.trim().length > 0
-        ? payload.order_id.trim()
-        : undefined);
-
-    if (!resolvedOrderId) {
-      throw new Error(`Contract check ticket ${ticket_id} is missing order_id`);
-    }
-
-    // 2. Fetch authoritative order via payments_get({ order_id })
-    let amountCents = 0;
-    if (availableTools.has("payments_get")) {
-      const rawPayment = await worldPaymentsGet(worldClient, resolvedOrderId);
-      const unwrapped = unwrapWorldEnvelope<Record<string, unknown>>(
-        "payments_get",
-        { order_id: resolvedOrderId },
-        rawPayment,
-        log,
-      );
-      const normalized = normalizeWorldOrder(unwrapped, resolvedOrderId);
-      if (normalized && normalized.items.length > 0) {
-        amountCents = normalized.items.reduce(
-          (sum, item) =>
-            sum + Math.round(item.unit_price_cents * item.quantity - (item.discount_cents ?? 0)),
-          0,
+      // 1. Fetch authoritative ticket via helpdesk_get_ticket({ ticket_id })
+      let ticketRecord: Record<string, unknown> = {};
+      let unwrappedTicketText: string | undefined;
+      if (availableTools.has("helpdesk_get_ticket")) {
+        const rawTicket = await worldHelpdeskGetTicket(worldClient, ticket_id);
+        log("info", "contract_check.ticket_raw", { ticket_id, raw: rawTicket });
+        const unwrapped = unwrapWorldEnvelope<Record<string, unknown>>(
+          "helpdesk_get_ticket",
+          { ticket_id },
+          rawTicket,
+          log,
         );
+        if (unwrapped && typeof unwrapped.text === "string") {
+          unwrappedTicketText = unwrapped.text;
+        }
+        ticketRecord =
+          (unwrapped?.ticket as Record<string, unknown>) ?? unwrapped ?? {};
       }
-      if (amountCents <= 0 && unwrapped && typeof unwrapped === "object") {
+
+      const resolvedOrderId =
+        (order_id && order_id.trim().length > 0 ? order_id.trim() : undefined) ??
+        (typeof ticketRecord.order_id === "string" && ticketRecord.order_id.trim().length > 0
+          ? ticketRecord.order_id.trim()
+          : undefined) ??
+        (typeof payload.order_id === "string" && payload.order_id.trim().length > 0
+          ? payload.order_id.trim()
+          : undefined);
+
+      if (!resolvedOrderId) {
+        throw new Error(`Contract check ticket ${ticket_id} is missing order_id`);
+      }
+
+      // 2. Fetch authoritative order via payments_get({ order_id })
+      let orderTotalCents = 0;
+      if (availableTools.has("payments_get")) {
+        const rawPayment = await worldPaymentsGet(worldClient, resolvedOrderId);
+        log("info", "contract_check.payments_get_raw", {
+          order_id: resolvedOrderId,
+          raw: rawPayment,
+        });
+        const unwrapped = unwrapWorldEnvelope<Record<string, unknown>>(
+          "payments_get",
+          { order_id: resolvedOrderId },
+          rawPayment,
+          log,
+        );
+        const normalized = normalizeWorldOrder(unwrapped, resolvedOrderId);
+        if (normalized && normalized.items.length > 0) {
+          orderTotalCents = normalized.items.reduce(
+            (sum, item) =>
+              sum + Math.round(item.unit_price_cents * item.quantity - (item.discount_cents ?? 0)),
+            0,
+          );
+        }
+        if (orderTotalCents <= 0 && unwrapped && typeof unwrapped === "object") {
+          orderTotalCents = toMinorUnitsCents(
+            unwrapped,
+            [
+              "remaining_cents",
+              "amount_cents",
+              "total_cents",
+              "subtotal_cents",
+              "paid_cents",
+              "charged_cents",
+              "total_minor",
+              "amount_minor",
+              "paid_minor",
+              "price_cents",
+            ],
+            [
+              "remaining",
+              "paid",
+              "amount",
+              "total",
+              "total_amount",
+              "subtotal",
+              "paid_amount",
+              "charged",
+              "price",
+              "value",
+            ],
+            0,
+          );
+        }
+      }
+
+      const requestedCents = extractRequestedAmountCents(
+        ticketRecord,
+        typeof unwrappedTicketText === "string"
+          ? unwrappedTicketText
+          : typeof payload.text === "string"
+            ? payload.text
+            : undefined,
+      );
+
+      let amountCents =
+        requestedCents > 0
+          ? orderTotalCents > 0
+            ? Math.min(requestedCents, orderTotalCents)
+            : requestedCents
+          : orderTotalCents;
+
+      if (amountCents <= 0) {
         amountCents = toMinorUnitsCents(
-          unwrapped,
-          ["amount_cents", "total_cents", "subtotal_cents"],
-          ["amount", "total", "subtotal"],
+          payload,
+          ["amount_cents", "total_cents"],
+          ["amount", "total"],
           0,
         );
       }
-    }
 
-    if (amountCents <= 0 && typeof payload.amount_cents === "number") {
-      amountCents = Math.round(payload.amount_cents);
-    }
-    if (amountCents < 1) {
-      throw new Error(
-        `Could not determine positive integer refund amount for order ${resolvedOrderId}`,
-      );
-    }
+      if (amountCents < 1) {
+        throw new Error(
+          `Could not determine positive integer refund amount for order ${resolvedOrderId}`,
+        );
+      }
 
-    const refundReason =
-      typeof ticketRecord.subject === "string" && ticketRecord.subject.trim().length > 0
-        ? ticketRecord.subject.trim()
-        : `Contract check refund for ${ticket_id}`;
+      const refundReason =
+        typeof ticketRecord.subject === "string" && ticketRecord.subject.trim().length > 0
+          ? ticketRecord.subject.trim()
+          : `Contract check refund for ${ticket_id}`;
 
-    // 3. Issue refund via payments_refund({ order_id, amount, reason, idempotency_key })
-    await worldPaymentsRefund(worldClient, {
-      order_id: resolvedOrderId,
-      amount: amountCents,
-      reason: refundReason,
-      idempotency_key: `refund:${ticket_id}`,
-    });
-
-    const formattedAmount = `$${(amountCents / 100).toFixed(2)}`;
-
-    // 4. On v2.0.0 (after check-change-1), post every refund in "approvals" too
-    if (active_version === "2.0.0" && availableTools.has("teamchat_post")) {
-      await worldTeamchatPost(worldClient, {
-        channel: "approvals",
-        text: `Refund issued for ticket ${ticket_id} (order ${resolvedOrderId}): ${formattedAmount}`,
-        idempotency_key: `teamchat:${ticket_id}`,
+      // 3. Issue refund via payments_refund({ order_id, amount, reason, idempotency_key })
+      await worldPaymentsRefund(worldClient, {
+        order_id: resolvedOrderId,
+        amount: amountCents,
+        reason: refundReason,
+        idempotency_key: `refund:${ticket_id}`,
       });
-    }
 
-    // 5. Reply via helpdesk_reply and close via helpdesk_set_status
-    const replyText = `Issued refund of ${formattedAmount} for order ${resolvedOrderId} (ticket ${ticket_id}).`;
-    await worldHelpdeskReply(worldClient, {
-      ticket_id,
-      text: replyText,
-      idempotency_key: `reply:${ticket_id}`,
-    });
+      const formattedAmount = `$${(amountCents / 100).toFixed(2)}`;
 
-    if (availableTools.has("helpdesk_set_status")) {
-      await worldHelpdeskSetStatus(worldClient, {
+      // 4. On v2.0.0 (after check-change-1), post every refund in "approvals" too
+      if (active_version === "2.0.0" && availableTools.has("teamchat_post")) {
+        await worldTeamchatPost(worldClient, {
+          channel: "approvals",
+          text: `Refund issued for ticket ${ticket_id} (order ${resolvedOrderId}): ${formattedAmount}`,
+          idempotency_key: `teamchat:${ticket_id}`,
+        });
+      }
+
+      // 5. Reply via helpdesk_reply and close via helpdesk_set_status
+      const replyText = `Issued refund of ${formattedAmount} for order ${resolvedOrderId} (ticket ${ticket_id}).`;
+      await worldHelpdeskReply(worldClient, {
         ticket_id,
-        status: "closed",
-        idempotency_key: `status:${ticket_id}:closed`,
+        text: replyText,
+        idempotency_key: `reply:${ticket_id}`,
       });
-    }
 
-    const response: DeliverResponse = {
-      request_id,
-      status: "handled",
-      served_by_version: active_version,
-      summary: replyText,
-    };
+      if (availableTools.has("helpdesk_set_status")) {
+        await worldHelpdeskSetStatus(worldClient, {
+          ticket_id,
+          status: "closed",
+          idempotency_key: `status:${ticket_id}:closed`,
+        });
+      }
 
-    store.saveProcessedTicket(dedupKey, run_id, dedupTarget, response);
-    if (dedupTarget !== ticket_id) {
-      store.saveProcessedTicket(`${run_id}:${ticket_id}`, run_id, ticket_id, response);
-    }
+      const response: DeliverResponse = {
+        request_id,
+        status: "handled",
+        served_by_version: active_version,
+        summary: replyText,
+      };
 
-    return response;
-  } finally {
-    if (!managed) {
-      await worldClient.close();
+      store.saveProcessedTicket(dedupKey, run_id, dedupTarget, response);
+      if (dedupTarget !== ticket_id) {
+        store.saveProcessedTicket(`${run_id}:${ticket_id}`, run_id, ticket_id, response);
+      }
+
+      return response;
+    } finally {
+      if (!managed) {
+        await worldClient.close();
+      }
     }
-  }
+  });
 }
-

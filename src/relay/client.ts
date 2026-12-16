@@ -300,6 +300,7 @@ export class RelayClient {
   private transport: StreamableHTTPClientTransport | null = null;
   private abortController: AbortController | null = null;
   private replySchema: JsonSchema | undefined = undefined;
+  private readonly inFlightReplies = new Set<Promise<void>>();
 
   constructor(config: RelayClientConfig, handlers: ContractHandlers) {
     this.relayUrl = config.relayUrl;
@@ -392,33 +393,19 @@ export class RelayClient {
           parsed_item: item,
         });
 
-        const ackArgs = { message_id: item.message_id };
-        this.log("info", "relay.ack_request", {
-          tool: "endpoint_inbox_ack",
-          arguments: ackArgs,
-        });
-
-        const ackRes = await this.client!.callTool({
-          name: "endpoint_inbox_ack",
-          arguments: ackArgs,
-        });
-
-        this.log("info", "relay.ack_response", {
-          message_id: item.message_id,
-          isError: Boolean(ackRes.isError),
-          content: ackRes.content,
-          raw: ackRes,
-        });
-
-        if (ackRes.isError) {
-          this.log("error", "relay.ack_error", {
-            message_id: item.message_id,
-            isError: true,
-            content: ackRes.content,
+        // Dispatch ack + handle + reply concurrently on the dedicated reply session so
+        // endpoint_inbox_next resumes immediately and never stalls behind ack/reply I/O.
+        const task = this.handleAndReply(item)
+          .catch((err) => {
+            this.log("error", "relay.reply_unhandled", {
+              message_id: item.message_id,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          })
+          .finally(() => {
+            this.inFlightReplies.delete(task);
           });
-        }
-
-        await this.handleAndReply(item);
+        this.inFlightReplies.add(task);
       } catch (err) {
         if (signal.aborted) {
           break;
@@ -435,6 +422,9 @@ export class RelayClient {
       }
     }
 
+    if (this.inFlightReplies.size > 0) {
+      await Promise.allSettled([...this.inFlightReplies]);
+    }
     await this.disconnect();
   }
 
@@ -481,10 +471,51 @@ export class RelayClient {
     }
   }
 
+  private async ackMessage(messageId: string): Promise<void> {
+    if (!this.client) {
+      return;
+    }
+
+    const ackArgs = { message_id: messageId };
+    this.log("info", "relay.ack_request", {
+      tool: "endpoint_inbox_ack",
+      arguments: ackArgs,
+    });
+
+    try {
+      const ackRes = await this.client.callTool({
+        name: "endpoint_inbox_ack",
+        arguments: ackArgs,
+      });
+
+      this.log("info", "relay.ack_response", {
+        message_id: messageId,
+        isError: Boolean(ackRes.isError),
+        content: ackRes.content,
+        raw: ackRes,
+      });
+
+      if (ackRes.isError) {
+        this.log("error", "relay.ack_error", {
+          message_id: messageId,
+          isError: true,
+          content: ackRes.content,
+        });
+      }
+    } catch (err) {
+      this.log("warn", "relay.ack_failed", {
+        message_id: messageId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   private async handleAndReply(item: RelayInboxItem): Promise<void> {
     if (!this.client) {
       throw new Error("Relay client is not connected");
     }
+
+    const ackPromise = this.ackMessage(item.message_id);
 
     try {
       const result = await this.handleItem(item);
@@ -572,6 +603,8 @@ export class RelayClient {
           error: errorMessage,
         });
       }
+    } finally {
+      await ackPromise;
     }
   }
 }

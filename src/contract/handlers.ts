@@ -248,6 +248,18 @@ export function extractPersonaIds(viewResult: unknown): string[] {
   return ids;
 }
 
+function isValidHttpUrl(val: unknown): val is string {
+  if (typeof val !== "string" || val.trim().length === 0) {
+    return false;
+  }
+  try {
+    const parsed = new URL(val);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export class ContractHandlers {
   private readonly store: HarnessStore;
   private readonly log: LoggerFn;
@@ -626,8 +638,7 @@ export class ContractHandlers {
       this.log("info", "order.worker_stage", { order_id: orderId, state: "discovering" });
 
       const hasWorldConfig =
-        typeof order.world.mcp_url === "string" &&
-        order.world.mcp_url.length > 0 &&
+        isValidHttpUrl(order.world.mcp_url) &&
         (typeof order.world.factory_token === "string" ||
           typeof order.world.app_token === "string" ||
           typeof order.world.token === "string");
@@ -764,8 +775,7 @@ export class ContractHandlers {
           : "2026-01-10T09:00:00Z";
 
       const hasWorldConfig =
-        typeof order.world.mcp_url === "string" &&
-        order.world.mcp_url.length > 0 &&
+        isValidHttpUrl(order.world.mcp_url) &&
         (typeof order.world.factory_token === "string" ||
           typeof order.world.app_token === "string" ||
           typeof order.world.token === "string");

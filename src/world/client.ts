@@ -56,7 +56,8 @@ function assertPositiveInt(val: unknown, field: string, min = 1): number {
 }
 
 /**
- * Unwraps a Sim Hours World MCP `{ ok, data, error, grade }` envelope, throwing if `ok === false`.
+ * Unwraps a Sim Hours World MCP `{ ok, data, error, grade }` or `{ status, response }` envelope,
+ * throwing if `ok === false` or `status === "error"`.
  */
 export function unwrapWorldEnvelope<T = unknown>(
   toolName: string,
@@ -64,9 +65,16 @@ export function unwrapWorldEnvelope<T = unknown>(
   parsed: unknown,
   log: LoggerFn = defaultLogger,
 ): T {
-  if (parsed && typeof parsed === "object" && "ok" in parsed) {
-    const env = parsed as { ok?: unknown; data?: unknown; error?: unknown };
-    if (env.ok === false) {
+  if (parsed && typeof parsed === "object") {
+    const env = parsed as {
+      ok?: unknown;
+      data?: unknown;
+      status?: unknown;
+      response?: unknown;
+      error?: unknown;
+    };
+
+    if (env.ok === false || env.status === "error") {
       log("error", "world.tool_rejected", {
         tool: toolName,
         arguments: args,
@@ -74,8 +82,13 @@ export function unwrapWorldEnvelope<T = unknown>(
       });
       throw new Error(`World tool ${toolName} failed: ${JSON.stringify(parsed)}`);
     }
-    if ("data" in env && env.data !== undefined) {
+
+    if ("ok" in env && "data" in env && env.data !== undefined) {
       return env.data as T;
+    }
+
+    if ("response" in env && env.response !== undefined) {
+      return env.response as T;
     }
   }
   return parsed as T;

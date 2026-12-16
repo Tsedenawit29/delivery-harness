@@ -63,6 +63,37 @@ interface PooledClientEntry {
 
 const worldClientPool = new Map<string, PooledClientEntry>();
 const loggedToolsByRun = new Set<string>();
+const inFlightTickets = new Map<string, Promise<DeliverResponse>>();
+
+export async function runWithTicketDedup(
+  ticketKey: string,
+  requestId: string,
+  store: HarnessStore,
+  log: LoggerFn,
+  fn: () => Promise<DeliverResponse>,
+): Promise<DeliverResponse> {
+  const cached = store.getProcessedTicket(ticketKey);
+  if (cached !== undefined) {
+    const prev = cached as DeliverResponse;
+    log("info", "ticket.deduplicated_db", { ticket_key: ticketKey, request_id: requestId });
+    return { ...prev, request_id: requestId };
+  }
+
+  const inflight = inFlightTickets.get(ticketKey);
+  if (inflight) {
+    log("info", "ticket.deduplicated_inflight", { ticket_key: ticketKey, request_id: requestId });
+    const prev = await inflight;
+    return { ...prev, request_id: requestId };
+  }
+
+  const task = fn();
+  inFlightTickets.set(ticketKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightTickets.delete(ticketKey);
+  }
+}
 
 export async function closeAllHaldenWorldClients(): Promise<void> {
   for (const entry of worldClientPool.values()) {
@@ -122,14 +153,80 @@ export function toMinorUnitsCents(
     if (typeof val === "number" && Number.isFinite(val)) {
       return Math.round(val);
     }
+    if (typeof val === "string" && /^\d+$/.test(val.trim())) {
+      return Number(val.trim());
+    }
   }
   for (const key of genericKeys) {
     const val = record[key];
     if (typeof val === "number" && Number.isFinite(val)) {
       return Number.isInteger(val) ? val : Math.round(val * 100);
     }
+    if (typeof val === "string") {
+      const cleaned = val.trim().replace(/^\$/, "");
+      if (/^\d+(?:\.\d{1,2})?$/.test(cleaned)) {
+        return cleaned.includes(".")
+          ? Math.round(Number(cleaned) * 100)
+          : Number(cleaned);
+      }
+    }
   }
   return defaultVal;
+}
+
+/**
+ * Extracts a requested refund amount (in integer minor units / cents) from a ticket record
+ * or its customer text (e.g. "$45.00" or "2500 cents").
+ */
+export function extractRequestedAmountCents(
+  record: Record<string, unknown>,
+  fallbackText?: string,
+): number {
+  const fromFields = toMinorUnitsCents(
+    record,
+    ["refund_amount_cents", "requested_amount_cents", "amount_cents"],
+    ["refund_amount", "requested_amount", "amount"],
+    0,
+  );
+  if (fromFields > 0) {
+    return fromFields;
+  }
+
+  const text = [
+    record.text,
+    record.body,
+    record.description,
+    record.subject,
+    fallbackText,
+  ]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .join(" ");
+
+  const dollarMatch = /\$\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)/.exec(text);
+  if (dollarMatch) {
+    const dollars = Number(dollarMatch[1].replace(/,/g, ""));
+    if (Number.isFinite(dollars) && dollars > 0) {
+      return Math.round(dollars * 100);
+    }
+  }
+
+  const decimalMatch = /(?:^|[^\d.])(\d+(?:,\d{3})*\.\d{2})\b/.exec(text);
+  if (decimalMatch) {
+    const dollars = Number(decimalMatch[1].replace(/,/g, ""));
+    if (Number.isFinite(dollars) && dollars > 0) {
+      return Math.round(dollars * 100);
+    }
+  }
+
+  const centsMatch = /\b(\d+)\s*(?:cents?|¢)\b/i.exec(text);
+  if (centsMatch) {
+    const cents = Number(centsMatch[1]);
+    if (Number.isFinite(cents) && cents > 0) {
+      return Math.round(cents);
+    }
+  }
+
+  return 0;
 }
 
 /**
@@ -174,7 +271,9 @@ export function normalizeWorldOrder(
       ? rec.customer_email
       : typeof rec.email === "string"
         ? rec.email
-        : (fallbackEmail ?? "");
+        : typeof rec.customer === "string"
+          ? rec.customer
+          : (fallbackEmail ?? "");
 
   const deliveredAt =
     typeof rec.delivered_at === "string"
@@ -192,7 +291,11 @@ export function normalizeWorldOrder(
     0,
   );
 
-  const rawItems = Array.isArray(rec.items) ? rec.items : [];
+  const rawItems = Array.isArray(rec.items)
+    ? rec.items
+    : Array.isArray(rec.line_items)
+      ? rec.line_items
+      : [];
   let items: OrderLineItem[] = rawItems
     .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
     .map((entry, idx) => ({
@@ -211,8 +314,8 @@ export function normalizeWorldOrder(
       category: typeof entry.category === "string" ? entry.category : undefined,
       unit_price_cents: toMinorUnitsCents(
         entry,
-        ["unit_price_cents", "price_cents", "amount_cents"],
-        ["unit_price", "price", "amount"],
+        ["unit_price_cents", "price_cents", "amount_cents", "unit_price_minor", "price_minor", "amount_minor"],
+        ["unit_price", "price", "amount", "total"],
         0,
       ),
       quantity:
@@ -221,7 +324,7 @@ export function normalizeWorldOrder(
           : 1,
       discount_cents: toMinorUnitsCents(
         entry,
-        ["discount_cents"],
+        ["discount_cents", "discount_minor"],
         ["discount"],
         0,
       ),
@@ -230,15 +333,56 @@ export function normalizeWorldOrder(
     }));
 
   if (items.length === 0) {
-    const totalCents = toMinorUnitsCents(
+    let totalCents = toMinorUnitsCents(
       rec,
-      ["total_cents", "amount_cents", "subtotal_cents"],
-      ["amount", "total", "subtotal"],
+      [
+        "remaining_cents",
+        "total_cents",
+        "amount_cents",
+        "subtotal_cents",
+        "paid_cents",
+        "charged_cents",
+        "total_minor",
+        "amount_minor",
+        "paid_minor",
+        "price_cents",
+      ],
+      [
+        "remaining",
+        "paid",
+        "amount",
+        "total",
+        "total_amount",
+        "subtotal",
+        "paid_amount",
+        "charged",
+        "price",
+        "value",
+      ],
       0,
     );
+    if (totalCents === 0) {
+      const chargeList = Array.isArray(rec.charges)
+        ? rec.charges
+        : Array.isArray(rec.payments)
+          ? rec.payments
+          : Array.isArray(rec.transactions)
+            ? rec.transactions
+            : [];
+      for (const ch of chargeList) {
+        if (ch && typeof ch === "object") {
+          totalCents += toMinorUnitsCents(
+            ch as Record<string, unknown>,
+            ["amount_cents", "amount_minor", "total_cents"],
+            ["amount", "total", "paid"],
+            0,
+          );
+        }
+      }
+    }
     const alreadyRefundedCents = toMinorUnitsCents(
       rec,
-      ["refunded_cents", "refunded_amount_cents"],
+      ["refunded_cents", "refunded_amount_cents", "refunded_minor"],
       ["refunded_amount", "refunded"],
       0,
     );
@@ -416,61 +560,50 @@ export async function handleHaldenDelivery(
 
   const dedupTicketId = repeat_of ?? ticket_id;
   const ticketKey = `${run_id}:${dedupTicketId}`;
-  const cachedTicket = store.getProcessedTicket(ticketKey);
-  if (cachedTicket !== undefined) {
-    const prev = cachedTicket as DeliverResponse;
-    log("info", "halden.ticket_deduplicated", {
-      ticket_key: ticketKey,
-      request_id,
-      ticket_id,
-    });
-    return {
-      ...prev,
-      request_id,
-    };
-  }
 
-  const { client: worldClient, managed } = await getOrCreateRunWorldClient(
-    run_id,
-    world,
-    log,
-    params.worldClientFactory,
-  );
+  return runWithTicketDedup(ticketKey, request_id, store, log, async () => {
+    const { client: worldClient, managed } = await getOrCreateRunWorldClient(
+      run_id,
+      world,
+      log,
+      params.worldClientFactory,
+    );
 
-  try {
-    const tools = await worldClient.listTools();
-    const availableTools = new Set(tools.map((t) => t.name));
+    try {
+      const tools = await worldClient.listTools();
+      const availableTools = new Set(tools.map((t) => t.name));
 
-    if (!loggedToolsByRun.has(run_id)) {
-      loggedToolsByRun.add(run_id);
-      log("info", "halden.world_tools", {
-        run_id,
-        tools: [...availableTools],
-      });
-    }
-
-    // 1. Fetch authoritative ticket via helpdesk_get_ticket({ ticket_id })
-    let ticketRecord: Record<string, unknown> = {};
-    if (availableTools.has("helpdesk_get_ticket")) {
-      try {
-        const rawTicket = await worldHelpdeskGetTicket(worldClient, ticket_id);
-        const unwrapped = unwrapWorldEnvelope<Record<string, unknown>>(
-          "helpdesk_get_ticket",
-          { ticket_id },
-          rawTicket,
-          log,
-        );
-        ticketRecord =
-          (unwrapped?.ticket as Record<string, unknown>) ??
-          unwrapped ??
-          {};
-      } catch (err) {
-        log("warn", "halden.get_ticket_failed", {
-          ticket_id,
-          error: err instanceof Error ? err.message : String(err),
+      if (!loggedToolsByRun.has(run_id)) {
+        loggedToolsByRun.add(run_id);
+        log("info", "halden.world_tools", {
+          run_id,
+          tools: [...availableTools],
         });
       }
-    }
+
+      // 1. Fetch authoritative ticket via helpdesk_get_ticket({ ticket_id })
+      let ticketRecord: Record<string, unknown> = {};
+      if (availableTools.has("helpdesk_get_ticket")) {
+        try {
+          const rawTicket = await worldHelpdeskGetTicket(worldClient, ticket_id);
+          log("info", "halden.ticket_raw", { ticket_id, raw: rawTicket });
+          const unwrapped = unwrapWorldEnvelope<Record<string, unknown>>(
+            "helpdesk_get_ticket",
+            { ticket_id },
+            rawTicket,
+            log,
+          );
+          ticketRecord =
+            (unwrapped?.ticket as Record<string, unknown>) ??
+            unwrapped ??
+            {};
+        } catch (err) {
+          log("warn", "halden.get_ticket_failed", {
+            ticket_id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
 
     const subject =
       typeof ticketRecord.subject === "string"
@@ -617,13 +750,14 @@ export async function handleHaldenDelivery(
       log,
     });
 
-    store.saveProcessedTicket(ticketKey, run_id, dedupTicketId, response);
-    return response;
-  } finally {
-    if (!managed) {
-      await worldClient.close();
+      store.saveProcessedTicket(ticketKey, run_id, dedupTicketId, response);
+      return response;
+    } finally {
+      if (!managed) {
+        await worldClient.close();
+      }
     }
-  }
+  });
 }
 
 async function executeHaldenWorldActions(params: {
