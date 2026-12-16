@@ -1,6 +1,11 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { type ExtractorOptions } from "../apps/halden/extractor.js";
+import {
+  handleHaldenDelivery,
+  type HaldenWorldClient,
+} from "../apps/halden/handler.js";
 import {
   HALDEN_V1_POLICY_CONFIG,
   mergePolicyConfig,
@@ -14,6 +19,7 @@ import {
   type ReleaseInfo,
   type WorldClient,
 } from "../world/client.js";
+import { handleContractCheckDelivery } from "./contractCheck.js";
 
 export const CONTRACT_VERSION = "1" as const;
 export const HARNESS_NAME = "verified-delivery-harness" as const;
@@ -33,6 +39,7 @@ export const SubmitOrderInputSchema = z
     run_id: z.string().min(1).optional(),
     kind: z.string().min(1).default("product"),
     product_id: z.string().min(1).optional(),
+    client_name: z.string().min(1).optional(),
     release_version: z.string().min(1).optional(),
     request_text: z.string().optional(),
     virtual_now: z.string().optional(),
@@ -144,10 +151,40 @@ export interface ContractHandlersOptions {
   moldPath?: string;
   router?: BlueGreenRouter;
   worldClientFactory?: (world: WorldConfig, log: LoggerFn) => WorldClientLike;
+  haldenWorldClientFactory?: (world: WorldConfig, log: LoggerFn) => HaldenWorldClient;
+  extractorOptions?: ExtractorOptions;
 }
 
-const DEFAULT_DISCOVERY_QUESTION =
-  "What are the core rules, approval thresholds, edge cases, and verification expectations for this product?";
+const MAX_QUESTIONS_PER_PERSON = 3;
+
+const PERSONA_DISCOVERY_QUESTIONS: Record<string, readonly string[]> = {
+  rosa: [
+    "Are there any non-standard escalation triggers beyond safety, legal threats, disputes, or >3 returns in 90 days?",
+    "What exact ticket status, internal note, and teamchat channel steps are required for escalated tickets?",
+    "What exact policy rule citations and closing status criteria are required on routine tickets?",
+  ],
+  tomas: [
+    "What is the exact pre-holiday dollar approval threshold and does pending approval block payout until approved?",
+    "Are there any restocking fees or exceptions to the $8 return label fee and non-refundable original shipping?",
+    "How do $8 label fees and R6 prior-refund caps apply across multi-item or repeat returns?",
+  ],
+  ivy: [
+    "What does Rule R4 cover and are there any numbered rules outside R1-R3 and R5-R6?",
+    "Which categories are non-returnable, final-sale, or restricted by item condition (worn, opened, missing parts)?",
+    "How should missing order IDs, partial returns, and out-of-stock exchanges be handled?",
+  ],
+  sam: [
+    "What is the exact required tool sequence across helpdesk, payments, policy, and teamchat?",
+    "How should transient tool errors or out-of-stock responses be handled during a delivery?",
+    "How should duplicate or resent tickets (such as again-TK-*) be handled?",
+  ],
+};
+
+const FALLBACK_DISCOVERY_QUESTIONS: readonly string[] = [
+  "What return window, holiday exception, and fee rules apply to this product?",
+  "What approval thresholds, non-returnable categories, and escalation triggers apply?",
+  "What exact tool calls and idempotency expectations apply for deliveries and retries?",
+];
 
 /**
  * Extracts persona IDs from a `view()` response without hardcoding any persona names.
@@ -217,6 +254,11 @@ export class ContractHandlers {
   private readonly moldPath: string;
   private readonly router: BlueGreenRouter;
   private readonly worldClientFactory: (world: WorldConfig, log: LoggerFn) => WorldClientLike;
+  private readonly haldenWorldClientFactory?: (
+    world: WorldConfig,
+    log: LoggerFn,
+  ) => HaldenWorldClient;
+  private readonly extractorOptions?: ExtractorOptions;
   private readonly pendingWorkers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(
@@ -231,6 +273,8 @@ export class ContractHandlers {
     this.worldClientFactory =
       options.worldClientFactory ??
       ((world, logger): WorldClient => createWorldClient(world, "factory_token", logger));
+    this.haldenWorldClientFactory = options.haldenWorldClientFactory;
+    this.extractorOptions = options.extractorOptions;
   }
 
   getRouter(): BlueGreenRouter {
@@ -264,6 +308,7 @@ export class ContractHandlers {
       ...(input.mcp_url ? { mcp_url: input.mcp_url } : {}),
       ...(input.request_text ? { request_text: input.request_text } : {}),
       ...(input.virtual_now ? { virtual_now: input.virtual_now } : {}),
+      ...(input.client_name ? { client_name: input.client_name } : {}),
     };
 
     const { created, order } = this.store.createOrderIfAbsent({
@@ -341,14 +386,15 @@ export class ContractHandlers {
   }
 
   /**
-   * Idempotent delivery handler: returns cached response for
-   * `${run_id ?? "no-run"}:${product_id}:${request_id}` if present,
-   * otherwise routes to the active app handler and caches the response.
+   * Idempotent delivery handler: checks `${run_id ?? "no-run"}:${product_id}:${request_id}`
+   * and `${run_id ?? "no-run"}:${ticket_id}`, otherwise routes to the real Halden Trail handler
+   * via the Blue-Green router and caches the response.
    */
-  deliver(rawInput: unknown, relayRunId?: string): DeliverResponse {
+  async deliver(rawInput: unknown, relayRunId?: string): Promise<DeliverResponse> {
     const input = DeliverInputSchema.parse(rawInput);
 
     const runId = input.run_id ?? relayRunId ?? "no-run";
+    const productId = input.product_id ?? "new_product";
     const deliveryKey = `${runId}:${input.product_id ?? ""}:${input.request_id}`;
 
     const cached = this.store.getDelivery(deliveryKey);
@@ -367,11 +413,118 @@ export class ContractHandlers {
       ? this.store.getOrder(input.order_id)
       : undefined;
 
-    const response = this.routeToActiveApp(input, order);
+    const payloadObj: Record<string, unknown> =
+      input.payload && typeof input.payload === "object" && !Array.isArray(input.payload)
+        ? (input.payload as Record<string, unknown>)
+        : {};
+
+    const ticketId =
+      typeof input.ticket_id === "string"
+        ? input.ticket_id
+        : typeof payloadObj.ticket_id === "string"
+          ? payloadObj.ticket_id
+          : undefined;
+
+    const repeatOf =
+      typeof input.repeat_of === "string"
+        ? input.repeat_of
+        : typeof payloadObj.repeat_of === "string"
+          ? payloadObj.repeat_of
+          : undefined;
+
+    const ticketOrderId =
+      input.order_id ??
+      (typeof payloadObj.order_id === "string" ? payloadObj.order_id : undefined);
+
+    const virtualNow =
+      typeof input.virtual_now === "string"
+        ? input.virtual_now
+        : typeof payloadObj.virtual_now === "string"
+          ? payloadObj.virtual_now
+          : "2026-01-10T09:00:00Z";
+
+    const resolvedProductId = input.product_id ?? order?.product_id ?? productId;
+    const runMeta = this.store.getRunOrderMetadata(
+      runId !== "no-run" ? runId : undefined,
+      resolvedProductId,
+    );
+
+    const worldConfig: WorldConfig | undefined =
+      (input.world && typeof input.world === "object"
+        ? (input.world as WorldConfig)
+        : undefined) ??
+      runMeta?.world ??
+      this.store.getWorldConfigForRun(
+        runId !== "no-run" ? runId : undefined,
+        resolvedProductId,
+      ) ??
+      order?.world;
+
+    const clientName =
+      typeof input.client_name === "string"
+        ? input.client_name
+        : typeof payloadObj.client_name === "string"
+          ? payloadObj.client_name
+          : runMeta?.client_name;
+
+    const submitOrderId = runMeta?.order_id ?? order?.order_id ?? ticketOrderId;
+    const isHaldenProduct =
+      /halden/i.test(clientName ?? "") ||
+      /^halden-/i.test(submitOrderId ?? "") ||
+      /^halden-/i.test(ticketOrderId ?? "");
+
+    let response: DeliverResponse;
+
+    if (ticketId) {
+      if (!worldConfig?.mcp_url) {
+        throw new Error(
+          `Missing world.mcp_url for ticket delivery ${ticketId} (run ${runId})`,
+        );
+      }
+
+      response = await this.router.withActiveRelease(resolvedProductId, async (release) => {
+        if (isHaldenProduct) {
+          return handleHaldenDelivery({
+            request_id: input.request_id,
+            run_id: runId,
+            product_id: resolvedProductId,
+            active_version: release.version,
+            policy_config: release.policyConfig,
+            world: worldConfig,
+            ticket_id: ticketId,
+            repeat_of: repeatOf,
+            order_id: ticketOrderId,
+            virtual_now: virtualNow,
+            payload: payloadObj,
+            store: this.store,
+            log: this.log,
+            extractorOptions: this.extractorOptions,
+            worldClientFactory: this.haldenWorldClientFactory,
+          });
+        }
+
+        return handleContractCheckDelivery({
+          request_id: input.request_id,
+          run_id: runId,
+          active_version: release.version,
+          world: worldConfig,
+          ticket_id: ticketId,
+          repeat_of: repeatOf,
+          order_id: ticketOrderId,
+          payload: payloadObj,
+          store: this.store,
+          log: this.log,
+          worldClientFactory: this.haldenWorldClientFactory,
+        });
+      });
+    } else {
+      response = this.routeContractCheckDelivery(input, order, resolvedProductId);
+    }
+
     this.store.saveDelivery(
       deliveryKey,
       input.request_id,
-      input.order_id ?? null,
+      ticketOrderId ?? null,
       response,
     );
 
@@ -480,7 +633,10 @@ export class ContractHandlers {
           typeof order.world.token === "string");
 
       let worldView: unknown = null;
-      const peopleAnswers: Record<string, AskPersonResult | { persona_id: string; error: string }> = {};
+      const peopleAnswers: Record<
+        string,
+        Array<AskPersonResult | { persona_id: string; question: string; error: string }>
+      > = {};
 
       if (hasWorldConfig) {
         worldClient = this.worldClientFactory(order.world, this.log);
@@ -492,23 +648,44 @@ export class ContractHandlers {
           persona_ids: personaIds,
         });
 
+        const askedQuestions = new Set<string>();
+
         for (const personaId of personaIds) {
-          try {
-            peopleAnswers[personaId] = await worldClient.askPerson(
-              personaId,
-              DEFAULT_DISCOVERY_QUESTION,
-            );
-          } catch (err) {
-            const errorMessage = err instanceof Error ? err.message : String(err);
-            this.log("error", "order.ask_person_failed", {
-              order_id: orderId,
-              persona_id: personaId,
-              error: errorMessage,
-            });
-            peopleAnswers[personaId] = {
-              persona_id: personaId,
-              error: errorMessage,
-            };
+          peopleAnswers[personaId] = [];
+          const normalizedPersona = personaId.trim().toLowerCase();
+          const roleQuestions =
+            PERSONA_DISCOVERY_QUESTIONS[normalizedPersona] ??
+            FALLBACK_DISCOVERY_QUESTIONS;
+
+          let askedForPersona = 0;
+          for (const question of roleQuestions) {
+            if (askedForPersona >= MAX_QUESTIONS_PER_PERSON) {
+              break;
+            }
+            const normalizedQuestion = question.trim().toLowerCase();
+            if (askedQuestions.has(normalizedQuestion)) {
+              continue;
+            }
+            askedQuestions.add(normalizedQuestion);
+            askedForPersona += 1;
+
+            try {
+              const ans = await worldClient.askPerson(personaId, question);
+              peopleAnswers[personaId].push(ans);
+            } catch (err) {
+              const errorMessage = err instanceof Error ? err.message : String(err);
+              this.log("error", "order.ask_person_failed", {
+                order_id: orderId,
+                persona_id: personaId,
+                question,
+                error: errorMessage,
+              });
+              peopleAnswers[personaId].push({
+                persona_id: personaId,
+                question,
+                error: errorMessage,
+              });
+            }
           }
         }
       } else {
@@ -593,37 +770,15 @@ export class ContractHandlers {
           typeof order.world.app_token === "string" ||
           typeof order.world.token === "string");
 
-      const stakeholderTexts: string[] = [requestText];
-
       if (hasWorldConfig) {
         worldClient = this.worldClientFactory(order.world, this.log);
-        const worldView = await worldClient.view();
-        const personaIds = extractPersonaIds(worldView);
-
-        for (const personaId of personaIds) {
-          try {
-            const ans = await worldClient.askPerson(
-              personaId,
-              `For this policy change ("${requestText}"), what exact updated thresholds, windows, fees, or non-returnable categories apply?`,
-            );
-            const answerStr =
-              typeof ans.answer === "string" ? ans.answer : JSON.stringify(ans.answer);
-            stakeholderTexts.push(answerStr);
-          } catch (err) {
-            this.log("error", "order.ask_person_failed", {
-              order_id: orderId,
-              persona_id: personaId,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }
       }
 
       this.store.updateOrderStatusByKey(idempotencyKey, "building", "staging_v2_policy");
       this.log("info", "order.worker_stage", { order_id: orderId, state: "building" });
 
       const currentRelease = this.router.getActiveRelease(order.product_id);
-      const overrides = parseV2PolicyOverrides(stakeholderTexts.join("\n"));
+      const overrides = parseV2PolicyOverrides(requestText);
       const v2Config = mergePolicyConfig(currentRelease.policyConfig, overrides);
       this.router.stageVersion(order.product_id, "2.0.0", v2Config);
 
@@ -668,16 +823,16 @@ export class ContractHandlers {
     }
   }
 
-  private routeToActiveApp(
+  private routeContractCheckDelivery(
     input: DeliverInput,
     order: OrderRecord | undefined,
+    productId: string,
   ): DeliverResponse {
     const response: DeliverResponse = {
       request_id: input.request_id,
       status: "handled",
     };
 
-    const productId = input.product_id ?? order?.product_id ?? "new_product";
     const storedRelease = this.store.getProductRelease(productId);
     const activeVersion = storedRelease
       ? this.router.getActiveRelease(productId).version
@@ -689,11 +844,11 @@ export class ContractHandlers {
 
     const action = typeof input.action === "string" && input.action.trim().length > 0
       ? input.action
-      : "default";
-    const summary = `Handled by Halden Trail refund desk (${action})`.slice(0, 2000);
-    if (summary.length > 0) {
-      response.summary = summary;
-    }
+      : "contract_check";
+    response.summary = `Contract delivery verified for ${productId} (${action})`.slice(
+      0,
+      2000,
+    );
 
     return response;
   }

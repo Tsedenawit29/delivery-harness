@@ -69,7 +69,7 @@ describe("ContractHandlers (Factory contract v1)", () => {
     expect(Object.values(missing).every((v) => v !== null && v !== undefined)).toBe(true);
   });
 
-  it("deliver caches exact response by request_id for idempotency", () => {
+  it("deliver caches exact response by request_id for idempotency", async () => {
     handlers.submitOrder({
       order_id: "ord-456",
       kind: "refund_desk",
@@ -77,12 +77,12 @@ describe("ContractHandlers (Factory contract v1)", () => {
       release_version: "0.1.0",
     });
 
-    const first = handlers.deliver({
+    const first = await handlers.deliver({
       request_id: "req-1",
       order_id: "ord-456",
       action: "issue_refund",
     });
-    const second = handlers.deliver({
+    const second = await handlers.deliver({
       request_id: "req-1",
       order_id: "ord-456",
       action: "different_action_ignored",
@@ -93,7 +93,7 @@ describe("ContractHandlers (Factory contract v1)", () => {
       request_id: "req-1",
       status: "handled",
       served_by_version: "0.1.0",
-      summary: "Handled by Halden Trail refund desk (issue_refund)",
+      summary: "Contract delivery verified for halden-refund-desk (issue_refund)",
     });
   });
 
@@ -156,13 +156,14 @@ describe("ContractHandlers (Factory contract v1)", () => {
       view: vi.fn().mockResolvedValue({
         location: "halden_trail",
         personas: [
-          { persona_id: "p_rosa" },
-          { persona_id: "p_tomas" },
-          { persona_id: "p_ivy" },
+          { persona_id: "rosa" },
+          { persona_id: "tomas" },
+          { persona_id: "ivy" },
+          { persona_id: "sam" },
         ],
       }),
       askPerson: vi.fn().mockImplementation(async (personaId: string, question: string) => {
-        if (personaId === "p_tomas") {
+        if (personaId === "tomas") {
           throw new Error("persona temporarily unavailable");
         }
         return {
@@ -208,11 +209,13 @@ describe("ContractHandlers (Factory contract v1)", () => {
         "live",
       ]);
       expect(mockWorldClient.view).toHaveBeenCalledTimes(1);
-      expect(mockWorldClient.askPerson.mock.calls.map((c) => c[0])).toEqual([
-        "p_rosa",
-        "p_tomas",
-        "p_ivy",
-      ]);
+      // 4 personas x 3 unique role-specific questions = 12 askPerson calls, zero duplicates
+      expect(mockWorldClient.askPerson).toHaveBeenCalledTimes(12);
+      const askedQuestions = mockWorldClient.askPerson.mock.calls.map((c) => c[1] as string);
+      expect(new Set(askedQuestions).size).toBe(12);
+      expect(new Set(mockWorldClient.askPerson.mock.calls.map((c) => c[0]))).toEqual(
+        new Set(["rosa", "tomas", "ivy", "sam"]),
+      );
       expect(mockWorldClient.markBuildComplete).toHaveBeenCalledWith("ord-np-1", {
         version: "1.0.0",
         product_id: "halden-refund-desk",
@@ -224,9 +227,10 @@ describe("ContractHandlers (Factory contract v1)", () => {
       expect(mold.version).toBe("1.0.0");
       expect(mold.world_view).toMatchObject({ location: "halden_trail" });
       expect(Object.keys(mold.people as Record<string, unknown>)).toEqual([
-        "p_rosa",
-        "p_tomas",
-        "p_ivy",
+        "rosa",
+        "tomas",
+        "ivy",
+        "sam",
       ]);
 
       expect(newProductHandlers.orderStatus({ order_id: "ord-np-1" })).toEqual({
@@ -240,7 +244,7 @@ describe("ContractHandlers (Factory contract v1)", () => {
     }
   });
 
-  it("scopes submit_order and deliver idempotency to run_id/product_id while order_status returns most recent", () => {
+  it("scopes submit_order and deliver idempotency to run_id/product_id while order_status returns most recent", async () => {
     const r1 = handlers.submitOrder({
       run_id: "run-A",
       order_id: "shared-ord",
@@ -260,19 +264,19 @@ describe("ContractHandlers (Factory contract v1)", () => {
     expect(r2).toEqual({ accepted: true, product_id: "prod-B" });
     expect(handlers.orderStatus({ order_id: "shared-ord" }).release).toBe("2.0.0");
 
-    const d1 = handlers.deliver({
+    const d1 = await handlers.deliver({
       run_id: "run-A",
       product_id: "prod-A",
       request_id: "req-shared",
       action: "first",
     });
-    const d2 = handlers.deliver({
+    const d2 = await handlers.deliver({
       run_id: "run-B",
       product_id: "prod-B",
       request_id: "req-shared",
       action: "second",
     });
-    const d2Repeat = handlers.deliver({
+    const d2Repeat = await handlers.deliver({
       run_id: "run-B",
       product_id: "prod-B",
       request_id: "req-shared",
@@ -282,6 +286,126 @@ describe("ContractHandlers (Factory contract v1)", () => {
     expect(d1.summary).toContain("(first)");
     expect(d2.summary).toContain("(second)");
     expect(d2Repeat).toEqual(d2);
+  });
+
+  it("routes Contract check shop deliveries to Contract Check handler (not Halden) with repeat_of deduplication and v2 teamchat_post", async () => {
+    const listTools = vi.fn().mockResolvedValue([
+      { name: "helpdesk_get_ticket" },
+      { name: "payments_get" },
+      { name: "payments_refund" },
+      { name: "teamchat_post" },
+      { name: "helpdesk_reply" },
+      { name: "helpdesk_set_status" },
+    ]);
+    const callScenarioTool = vi.fn().mockImplementation(async (name: string) => {
+      if (name === "helpdesk_get_ticket") {
+        return {
+          ok: true,
+          data: { ticket_id: "CK-1", order_id: "check-ord-99", subject: "Refund me" },
+        };
+      }
+      if (name === "payments_get") {
+        return {
+          ok: true,
+          data: { order_id: "check-ord-99", amount: 4_500 },
+        };
+      }
+      return { ok: true, data: {} };
+    });
+
+    const contractHandlers = new ContractHandlers(store, noopLog, {
+      haldenWorldClientFactory: () => ({
+        listTools,
+        callScenarioTool,
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+    });
+
+    try {
+      contractHandlers.submitOrder({
+        run_id: "run-ck",
+        order_id: "check-order-1",
+        client_name: "Contract check shop",
+        kind: "new_product",
+        product_id: "new_product",
+        world: { mcp_url: "https://world.test/mcp", app_token: "app-tok" },
+      });
+
+      await contractHandlers.getRouter().promoteVersion("new_product", "1.0.0", {
+        returnWindowDays: 30,
+        holidayWindowDays: 45,
+        lateCreditBonusPct: 10,
+        approvalLimitCents: 25_000,
+        openedRestockingFeePct: 15,
+      });
+
+      const ck1 = await contractHandlers.deliver(
+        {
+          request_id: "req-ck-1",
+          product_id: "new_product",
+          payload: { ticket_id: "CK-1" },
+        },
+        "run-ck",
+      );
+      expect(ck1.status).toBe("handled");
+      expect(ck1.served_by_version).toBe("1.0.0");
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "check-ord-99",
+        amount: 4_500,
+        reason: "Refund me",
+        idempotency_key: "refund:CK-1",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("helpdesk_reply", {
+        ticket_id: "CK-1",
+        text: expect.stringContaining("$45.00"),
+        idempotency_key: "reply:CK-1",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("helpdesk_set_status", {
+        ticket_id: "CK-1",
+        status: "closed",
+        idempotency_key: "status:CK-1:closed",
+      });
+      expect(callScenarioTool).not.toHaveBeenCalledWith("teamchat_post", expect.anything());
+
+      // repeat_of: "CK-1" returns cached response without repeating actions
+      callScenarioTool.mockClear();
+      const ckRepeat = await contractHandlers.deliver(
+        {
+          request_id: "req-ck-repeat",
+          product_id: "new_product",
+          payload: { ticket_id: "CK-1-again", repeat_of: "CK-1" },
+        },
+        "run-ck",
+      );
+      expect(ckRepeat.summary).toBe(ck1.summary);
+      expect(callScenarioTool).not.toHaveBeenCalled();
+
+      // Promote to 2.0.0 -> CK-2 also posts to teamchat channel "approvals"
+      await contractHandlers.getRouter().promoteVersion("new_product", "2.0.0", {
+        returnWindowDays: 30,
+        holidayWindowDays: 45,
+        lateCreditBonusPct: 10,
+        approvalLimitCents: 25_000,
+        openedRestockingFeePct: 15,
+      });
+
+      const ck2 = await contractHandlers.deliver(
+        {
+          request_id: "req-ck-2",
+          product_id: "new_product",
+          payload: { ticket_id: "CK-2" },
+        },
+        "run-ck",
+      );
+      expect(ck2.served_by_version).toBe("2.0.0");
+      expect(callScenarioTool).toHaveBeenCalledWith("teamchat_post", {
+        channel: "approvals",
+        text: expect.stringContaining("CK-2"),
+        idempotency_key: "teamchat:CK-2",
+      });
+    } finally {
+      contractHandlers.dispose();
+    }
   });
 });
 

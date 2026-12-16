@@ -35,18 +35,17 @@ describe("Blue-Green Deployment & Change Orders (v1 -> v2)", () => {
     );
 
     const mockWorldClient = {
-      view: vi.fn().mockImplementation(async () => {
-        await changeDiscoveryGate;
-        return { personas: [{ persona_id: "sam" }] };
-      }),
+      view: vi.fn().mockResolvedValue({ personas: [{ persona_id: "sam" }] }),
       askPerson: vi.fn().mockResolvedValue({
         persona_id: "sam",
         question: "policy?",
-        answer:
-          "Updated return window to 14 days, restocking fee to 20%, approval limit to $500, non-returnable categories: electronics.",
+        answer: "unused",
       }),
       markBuildComplete: vi.fn().mockResolvedValue({ ok: true }),
-      reportChangeLive: vi.fn().mockResolvedValue({ ok: true }),
+      reportChangeLive: vi.fn().mockImplementation(async () => {
+        await changeDiscoveryGate;
+        return { ok: true };
+      }),
       close: vi.fn().mockResolvedValue(undefined),
     };
 
@@ -76,13 +75,14 @@ describe("Blue-Green Deployment & Change Orders (v1 -> v2)", () => {
         },
       );
 
-      // Submit mid-shift change order
+      // Submit mid-shift change order (ask_person skipped; parsed directly from request_text)
       const submitRes = handlers.submitOrder({
         order_id: "chg-1",
         run_id: "run-bg",
         kind: "change",
         product_id: "halden-refund-desk",
-        request_text: "Update return window to 14 days and approval limit to $500.",
+        request_text:
+          "Update return window to 14 days, restocking fee to 20%, approval limit to $500, non-returnable categories: electronics.",
         virtual_now: "2026-01-20T09:00:00Z",
         world: {
           mcp_url: "https://world.test/mcp",
@@ -91,18 +91,21 @@ describe("Blue-Green Deployment & Change Orders (v1 -> v2)", () => {
       });
       expect(submitRes).toEqual({ accepted: true, product_id: "halden-refund-desk" });
 
-      // Wait briefly so worker enters discovering and blocks on gate
+      // Wait briefly for worker to reach reportChangeLive gate
       await new Promise((resolve) => setTimeout(resolve, 25));
 
-      // During change build, deliver MUST still serve 1.0.0
-      const duringBuild = handlers.deliver({
+      // Verify ask_person was skipped during mid-shift change order
+      expect(mockWorldClient.askPerson).not.toHaveBeenCalled();
+
+      // While in-flight v1 request is still open, deliver MUST still serve 1.0.0
+      const duringBuild = await handlers.deliver({
         request_id: "req-during-build",
         product_id: "halden-refund-desk",
         order_id: "chg-1",
       });
       expect(duringBuild.served_by_version).toBe("1.0.0");
 
-      // Allow discovery & in-flight request to complete
+      // Release in-flight v1 request and change gate
       resolveInFlight();
       expect(await inFlightPromise).toBe("1.0.0");
       releaseChangeDiscovery();
@@ -124,7 +127,7 @@ describe("Blue-Green Deployment & Change Orders (v1 -> v2)", () => {
       });
 
       // Immediately after report_change_live, deliver serves 2.0.0
-      const afterPromote = handlers.deliver({
+      const afterPromote = await handlers.deliver({
         request_id: "req-after-promote",
         product_id: "halden-refund-desk",
         order_id: "chg-1",
