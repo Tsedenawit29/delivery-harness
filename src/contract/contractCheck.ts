@@ -67,11 +67,25 @@ export async function handleContractCheckDelivery(
       const tools = await worldClient.listTools();
       const availableTools = new Set(tools.map((t) => t.name));
 
-      // 1. Fetch authoritative ticket via helpdesk_get_ticket({ ticket_id })
+      const knownOrderId =
+        (order_id && order_id.trim().length > 0 ? order_id.trim() : undefined) ??
+        (typeof payload.order_id === "string" && payload.order_id.trim().length > 0
+          ? payload.order_id.trim()
+          : undefined);
+
+      // 1 & 2. Fetch authoritative ticket and (when order_id is already known) order in parallel
+      const [rawTicket, preFetchedRawPayment] = await Promise.all([
+        availableTools.has("helpdesk_get_ticket")
+          ? worldHelpdeskGetTicket(worldClient, ticket_id)
+          : Promise.resolve(undefined),
+        knownOrderId && availableTools.has("payments_get")
+          ? worldPaymentsGet(worldClient, knownOrderId)
+          : Promise.resolve(undefined),
+      ]);
+
       let ticketRecord: Record<string, unknown> = {};
       let unwrappedTicketText: string | undefined;
-      if (availableTools.has("helpdesk_get_ticket")) {
-        const rawTicket = await worldHelpdeskGetTicket(worldClient, ticket_id);
+      if (rawTicket !== undefined) {
         log("info", "contract_check.ticket_raw", { ticket_id, raw: rawTicket });
         const unwrapped = unwrapWorldEnvelope<Record<string, unknown>>(
           "helpdesk_get_ticket",
@@ -87,22 +101,20 @@ export async function handleContractCheckDelivery(
       }
 
       const resolvedOrderId =
-        (order_id && order_id.trim().length > 0 ? order_id.trim() : undefined) ??
+        knownOrderId ??
         (typeof ticketRecord.order_id === "string" && ticketRecord.order_id.trim().length > 0
           ? ticketRecord.order_id.trim()
-          : undefined) ??
-        (typeof payload.order_id === "string" && payload.order_id.trim().length > 0
-          ? payload.order_id.trim()
           : undefined);
 
       if (!resolvedOrderId) {
         throw new Error(`Contract check ticket ${ticket_id} is missing order_id`);
       }
 
-      // 2. Fetch authoritative order via payments_get({ order_id })
+      // 2b. Fetch authoritative order via payments_get({ order_id }) if it was discovered from ticket
       let orderTotalCents = 0;
       if (availableTools.has("payments_get")) {
-        const rawPayment = await worldPaymentsGet(worldClient, resolvedOrderId);
+        const rawPayment =
+          preFetchedRawPayment ?? (await worldPaymentsGet(worldClient, resolvedOrderId));
         log("info", "contract_check.payments_get_raw", {
           order_id: resolvedOrderId,
           raw: rawPayment,
@@ -198,31 +210,39 @@ export async function handleContractCheckDelivery(
       });
 
       const formattedAmount = `$${(amountCents / 100).toFixed(2)}`;
+      const replyText = `Issued refund of ${formattedAmount} for order ${resolvedOrderId} (ticket ${ticket_id}).`;
 
-      // 4. On v2.0.0 (after check-change-1), post every refund in "approvals" too
+      // 4 & 5. Post to #approvals on v2.0.0, reply to customer, and close ticket in parallel
+      const postRefundActions: Array<Promise<unknown>> = [];
       if (active_version === "2.0.0" && availableTools.has("teamchat_post")) {
-        await worldTeamchatPost(worldClient, {
-          channel: "approvals",
-          text: `Refund issued for ticket ${ticket_id} (order ${resolvedOrderId}): ${formattedAmount}`,
-          idempotency_key: `teamchat:${ticket_id}`,
-        });
+        postRefundActions.push(
+          worldTeamchatPost(worldClient, {
+            channel: "approvals",
+            text: `Refund issued for ticket ${ticket_id} (order ${resolvedOrderId}): ${formattedAmount}`,
+            idempotency_key: `teamchat:${ticket_id}`,
+          }),
+        );
       }
 
-      // 5. Reply via helpdesk_reply and close via helpdesk_set_status
-      const replyText = `Issued refund of ${formattedAmount} for order ${resolvedOrderId} (ticket ${ticket_id}).`;
-      await worldHelpdeskReply(worldClient, {
-        ticket_id,
-        text: replyText,
-        idempotency_key: `reply:${ticket_id}`,
-      });
+      postRefundActions.push(
+        worldHelpdeskReply(worldClient, {
+          ticket_id,
+          text: replyText,
+          idempotency_key: `reply:${ticket_id}`,
+        }),
+      );
 
       if (availableTools.has("helpdesk_set_status")) {
-        await worldHelpdeskSetStatus(worldClient, {
-          ticket_id,
-          status: "closed",
-          idempotency_key: `status:${ticket_id}:closed`,
-        });
+        postRefundActions.push(
+          worldHelpdeskSetStatus(worldClient, {
+            ticket_id,
+            status: "closed",
+            idempotency_key: `status:${ticket_id}:closed`,
+          }),
+        );
       }
+
+      await Promise.all(postRefundActions);
 
       const response: DeliverResponse = {
         request_id,

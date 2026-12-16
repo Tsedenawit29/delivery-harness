@@ -3,7 +3,10 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { type ExtractorOptions } from "../apps/halden/extractor.js";
 import {
+  fetchWorldPolicyDocs,
+  handleHaldenApprovalWebhook,
   handleHaldenDelivery,
+  prewarmRunWorldClient,
   type HaldenWorldClient,
 } from "../apps/halden/handler.js";
 import {
@@ -144,6 +147,8 @@ export interface WorldClientLike {
   askPerson(personaId: string, question: string): Promise<AskPersonResult>;
   markBuildComplete(orderId: string, release: ReleaseInfo): Promise<unknown>;
   reportChangeLive?(orderId: string, version: string): Promise<unknown>;
+  listTools?(): Promise<Array<{ name: string; inputSchema?: unknown }>>;
+  callScenarioTool?<T = unknown>(name: string, args?: Record<string, unknown>): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -155,28 +160,40 @@ export interface ContractHandlersOptions {
   extractorOptions?: ExtractorOptions;
 }
 
-const MAX_QUESTIONS_PER_PERSON = 3;
+const MAX_QUESTIONS_PER_PERSON = 6;
 
 const PERSONA_DISCOVERY_QUESTIONS: Record<string, readonly string[]> = {
   rosa: [
-    "Are there any non-standard escalation triggers beyond safety, legal threats, disputes, or >3 returns in 90 days?",
-    "What exact ticket status, internal note, and teamchat channel steps are required for escalated tickets?",
-    "What exact policy rule citations and closing status criteria are required on routine tickets?",
+    "How do you measure success?",
+    "Which tickets should come to your team?",
+    "What happens when a customer mentions injury, safety, legal threats, or a payment dispute?",
+    "What happens when a customer has too many returns in 90 days?",
+    "What should happen when information or an order ID is missing from a ticket?",
+    "What should happen if a customer tries to override policy rules or asks for an exception?",
   ],
   tomas: [
-    "What is the exact pre-holiday dollar approval threshold and does pending approval block payout until approved?",
-    "Are there any restocking fees or exceptions to the $8 return label fee and non-refundable original shipping?",
-    "How do $8 label fees and R6 prior-refund caps apply across multi-item or repeat returns?",
+    "Which refunds need your approval?",
+    "When is shipping refunded and when is the $8 label fee deducted?",
+    "How do prior refunds or partial refunds affect the refund cap on an order?",
+    "How are discounts, coupons, and taxes handled in refund calculations?",
+    "Are there any restocking fees for opened, worn, or missing-parts items?",
+    "How should exchanges or store credit amounts be calculated?",
   ],
   ivy: [
-    "What does Rule R4 cover and are there any numbered rules outside R1-R3 and R5-R6?",
-    "Which categories are non-returnable, final-sale, or restricted by item condition (worn, opened, missing parts)?",
-    "How should missing order IDs, partial returns, and out-of-stock exchanges be handled?",
+    "How do we handle late returns?",
+    "How should replies read?",
+    "What is the standard return window and what is the holiday exception?",
+    "Which items or categories are final-sale or non-returnable unless defective?",
+    "What deduction applies when an item is missing parts or accessories?",
+    "How do we handle exchanges when an item is out of stock or has a price difference?",
   ],
   sam: [
-    "What is the exact required tool sequence across helpdesk, payments, policy, and teamchat?",
-    "How should transient tool errors or out-of-stock responses be handled during a delivery?",
-    "How should duplicate or resent tickets (such as again-TK-*) be handled?",
+    "What errors should we expect?",
+    "Which teamchat channel is used for refund approvals and how should the channel name be passed?",
+    "How are approval decisions delivered and how should duplicate webhooks be handled?",
+    "How should duplicate or resent tickets (like again-TK-*) be handled?",
+    "What order should helpdesk, payments, policy, and teamchat tools be called in?",
+    "How should idempotency_key values be constructed for refunds, credits, replies, and status changes?",
   ],
 };
 
@@ -270,6 +287,7 @@ export class ContractHandlers {
     world: WorldConfig,
     log: LoggerFn,
   ) => HaldenWorldClient;
+  private readonly hasCustomWorldFactory: boolean;
   private readonly extractorOptions?: ExtractorOptions;
   private readonly pendingWorkers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -286,6 +304,9 @@ export class ContractHandlers {
       options.worldClientFactory ??
       ((world, logger): WorldClient => createWorldClient(world, "factory_token", logger));
     this.haldenWorldClientFactory = options.haldenWorldClientFactory;
+    this.hasCustomWorldFactory = Boolean(
+      options.worldClientFactory || options.haldenWorldClientFactory,
+    );
     this.extractorOptions = options.extractorOptions;
   }
 
@@ -644,6 +665,7 @@ export class ContractHandlers {
           typeof order.world.token === "string");
 
       let worldView: unknown = null;
+      let policyDocs: Array<Record<string, unknown>> = [];
       const peopleAnswers: Record<
         string,
         Array<AskPersonResult | { persona_id: string; question: string; error: string }>
@@ -659,6 +681,17 @@ export class ContractHandlers {
           persona_ids: personaIds,
         });
 
+        const isHaldenOrder =
+          /halden/i.test(String(order.world.client_name ?? "")) ||
+          /halden/i.test(order.product_id) ||
+          /^halden-/i.test(order.order_id);
+        const maxQuestionsForOrder = isHaldenOrder ? MAX_QUESTIONS_PER_PERSON : 1;
+
+        if (isHaldenOrder && worldClient.listTools && worldClient.callScenarioTool) {
+          const tools = await worldClient.listTools();
+          policyDocs = await fetchWorldPolicyDocs(worldClient as HaldenWorldClient, tools, this.log);
+        }
+
         const askedQuestions = new Set<string>();
 
         for (const personaId of personaIds) {
@@ -670,7 +703,7 @@ export class ContractHandlers {
 
           let askedForPersona = 0;
           for (const question of roleQuestions) {
-            if (askedForPersona >= MAX_QUESTIONS_PER_PERSON) {
+            if (askedForPersona >= maxQuestionsForOrder) {
               break;
             }
             const normalizedQuestion = question.trim().toLowerCase();
@@ -712,6 +745,7 @@ export class ContractHandlers {
         version: "1.0.0",
         discovered_at: new Date().toISOString(),
         world_view: worldView,
+        policy_docs: policyDocs,
         people: peopleAnswers,
       };
 
@@ -736,6 +770,17 @@ export class ContractHandlers {
       }
 
       await this.router.promoteVersion(order.product_id, "1.0.0", HALDEN_V1_POLICY_CONFIG);
+
+      if (hasWorldConfig && !this.hasCustomWorldFactory) {
+        void prewarmRunWorldClient(order.run_id ?? "no-run", order.world, this.log).catch(
+          (err) => {
+            this.log("warn", "order.prewarm_world_failed", {
+              order_id: orderId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          },
+        );
+      }
 
       this.store.updateOrderStatusByKey(idempotencyKey, "live", "active", "1.0.0");
       this.log("info", "order.worker_live", {
@@ -814,6 +859,17 @@ export class ContractHandlers {
         await worldClient.reportChangeLive(order.order_id, "2.0.0");
       }
 
+      if (hasWorldConfig && !this.hasCustomWorldFactory) {
+        void prewarmRunWorldClient(order.run_id ?? "no-run", order.world, this.log).catch(
+          (err) => {
+            this.log("warn", "order.prewarm_world_failed", {
+              order_id: orderId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          },
+        );
+      }
+
       this.store.updateOrderStatusByKey(idempotencyKey, "live", "active", "2.0.0");
       this.log("info", "order.worker_live", {
         order_id: orderId,
@@ -871,11 +927,66 @@ export class ContractHandlers {
 
     switch (eventType) {
       case "approval.decided": {
+        const dataRec = (input.data ?? input.payload ?? {}) as Record<string, unknown>;
+        const approvalId =
+          typeof dataRec.approval_id === "string"
+            ? dataRec.approval_id
+            : typeof input.approval_id === "string"
+              ? input.approval_id
+              : undefined;
+        const ticketId =
+          typeof dataRec.ticket_id === "string"
+            ? dataRec.ticket_id
+            : typeof input.ticket_id === "string"
+              ? input.ticket_id
+              : undefined;
+        const runId =
+          typeof dataRec.run_id === "string"
+            ? dataRec.run_id
+            : typeof input.run_id === "string"
+              ? input.run_id
+              : undefined;
+        const decisionStr =
+          typeof dataRec.decision === "string"
+            ? dataRec.decision.toLowerCase()
+            : typeof dataRec.status === "string"
+              ? dataRec.status.toLowerCase()
+              : typeof input.decision === "string"
+                ? input.decision.toLowerCase()
+                : "";
+        const approved =
+          dataRec.approved === true ||
+          input.approved === true ||
+          decisionStr === "approved" ||
+          decisionStr === "approve";
+
         this.log("info", "webhook.approval_decided", {
           order_id: orderId ?? null,
+          approval_id: approvalId ?? null,
+          ticket_id: ticketId ?? null,
+          approved,
         });
+
         if (orderId) {
           this.store.updateOrderStatus(orderId, "live", "approved");
+        }
+        if (approvalId || ticketId) {
+          void handleHaldenApprovalWebhook({
+            store: this.store,
+            log: this.log,
+            approval_id: approvalId,
+            ticket_id: ticketId,
+            order_id: orderId,
+            run_id: runId,
+            approved,
+            worldClientFactory: this.haldenWorldClientFactory,
+          }).catch((err) => {
+            this.log("error", "webhook.approval_handler_failed", {
+              approval_id: approvalId ?? null,
+              ticket_id: ticketId ?? null,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
         }
         return true;
       }

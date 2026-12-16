@@ -209,10 +209,10 @@ describe("ContractHandlers (Factory contract v1)", () => {
         "live",
       ]);
       expect(mockWorldClient.view).toHaveBeenCalledTimes(1);
-      // 4 personas x 3 unique role-specific questions = 12 askPerson calls, zero duplicates
-      expect(mockWorldClient.askPerson).toHaveBeenCalledTimes(12);
+      // 4 personas x 6 unique role-specific questions = 24 askPerson calls, zero duplicates
+      expect(mockWorldClient.askPerson).toHaveBeenCalledTimes(24);
       const askedQuestions = mockWorldClient.askPerson.mock.calls.map((c) => c[1] as string);
-      expect(new Set(askedQuestions).size).toBe(12);
+      expect(new Set(askedQuestions).size).toBe(24);
       expect(new Set(mockWorldClient.askPerson.mock.calls.map((c) => c[0]))).toEqual(
         new Set(["rosa", "tomas", "ivy", "sam"]),
       );
@@ -595,6 +595,645 @@ describe("ContractHandlers (Factory contract v1)", () => {
       });
     } finally {
       contractHandlers.dispose();
+    }
+  });
+
+  it("uses 'solved' status and reads policy_list/policy_read for Halden Trail deliveries", async () => {
+    const listTools = vi.fn().mockResolvedValue([
+      { name: "policy_list", inputSchema: { type: "object", properties: {} } },
+      {
+        name: "policy_read",
+        inputSchema: {
+          type: "object",
+          properties: { slug: { type: "string" } },
+          required: ["slug"],
+        },
+      },
+      { name: "helpdesk_get_ticket" },
+      { name: "helpdesk_search" },
+      { name: "payments_get" },
+      { name: "payments_refund" },
+      { name: "helpdesk_reply" },
+      {
+        name: "helpdesk_set_status",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ticket_id: { type: "string" },
+            status: { type: "string", enum: ["open", "pending", "solved"] },
+            idempotency_key: { type: "string" },
+          },
+          required: ["idempotency_key", "status", "ticket_id"],
+        },
+      },
+    ]);
+
+    const callScenarioTool = vi.fn().mockImplementation(async (name: string) => {
+      if (name === "policy_list") {
+        return { status: "ok", response: [{ slug: "returns-policy" }] };
+      }
+      if (name === "policy_read") {
+        return { status: "ok", response: { slug: "returns-policy", text: "R3 30 days" } };
+      }
+      if (name === "helpdesk_get_ticket") {
+        return {
+          status: "ok",
+          response: {
+            ticket: {
+              id: "TK-103",
+              customer: "cust-103",
+              email: "casey.ford@example.com",
+              order_id: "HO-103",
+              text: "I'd like to return the hiking boots from HO-103 for a refund.",
+              status: "open",
+            },
+          },
+        };
+      }
+      if (name === "helpdesk_search") {
+        return { status: "ok", response: [] };
+      }
+      if (name === "payments_get") {
+        return {
+          status: "ok",
+          response: {
+            order_id: "HO-103",
+            customer: "cust-103",
+            paid: 12000,
+            remaining: 12000,
+            delivered_at: "2026-12-10T09:00:00Z",
+          },
+        };
+      }
+      return { status: "ok", response: { ok: true } };
+    });
+
+    const haldenHandlers = new ContractHandlers(store, noopLog, {
+      haldenWorldClientFactory: () => ({
+        listTools,
+        callScenarioTool,
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+    });
+
+    try {
+      haldenHandlers.submitOrder({
+        run_id: "run-halden-1",
+        order_id: "halden-order-1",
+        client_name: "Halden Trail",
+        kind: "new_product",
+        product_id: "new_product",
+        world: { mcp_url: "https://world.test/mcp", app_token: "app-tok" },
+      });
+
+      const out = await haldenHandlers.deliver(
+        {
+          request_id: "TK-103",
+          product_id: "new_product",
+          payload: { order_id: "HO-103", ticket_id: "TK-103" },
+          virtual_now: "2026-12-16T01:08:00Z",
+        },
+        "run-halden-1",
+      );
+
+      expect(out.status).toBe("handled");
+      expect(callScenarioTool).toHaveBeenCalledWith("policy_list", {});
+      expect(callScenarioTool).toHaveBeenCalledWith("policy_read", { slug: "returns-policy" });
+      expect(callScenarioTool).toHaveBeenCalledWith("helpdesk_set_status", {
+        ticket_id: "TK-103",
+        status: "solved",
+        idempotency_key: "status:TK-103:solved",
+      });
+    } finally {
+      haldenHandlers.dispose();
+    }
+  });
+
+  it("handles Halden Trail @2.0.0 tools (payments_find_orders, helpdesk_customer_returns, $8 policy label fee, blank order_id)", async () => {
+    const listTools = vi.fn().mockResolvedValue([
+      { name: "policy_list", inputSchema: { type: "object", properties: {} } },
+      {
+        name: "policy_read",
+        inputSchema: {
+          type: "object",
+          properties: { doc_id: { type: "string" } },
+          required: ["doc_id"],
+        },
+      },
+      { name: "helpdesk_get_ticket" },
+      {
+        name: "helpdesk_customer_returns",
+        inputSchema: {
+          type: "object",
+          properties: { customer: { type: "string" } },
+          required: ["customer"],
+        },
+      },
+      {
+        name: "payments_find_orders",
+        inputSchema: {
+          type: "object",
+          properties: { customer: { type: "string" } },
+          required: ["customer"],
+        },
+      },
+      {
+        name: "payments_refund",
+        inputSchema: {
+          type: "object",
+          properties: {
+            order_id: { type: "string" },
+            amount: { type: "integer" },
+            reason: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["amount", "idempotency_key", "order_id", "reason"],
+        },
+      },
+      { name: "helpdesk_reply" },
+      { name: "helpdesk_set_status" },
+    ]);
+
+    const callScenarioTool = vi.fn().mockImplementation(async (name: string) => {
+      if (name === "policy_list") {
+        return { status: "ok", response: [{ id: "r5-shipping" }] };
+      }
+      if (name === "policy_read") {
+        return {
+          status: "ok",
+          response: {
+            id: "r5-shipping",
+            text: "R5 Shipping: Otherwise an $8 label fee is deducted once per return.",
+          },
+        };
+      }
+      if (name === "helpdesk_get_ticket") {
+        return {
+          status: "ok",
+          response: {
+            ticket: {
+              id: "TK-106",
+              customer: "cust-106",
+              email: "jordan.lee@example.com",
+              order_id: "",
+              text: "Returning the jacket I bought, never worn.",
+              status: "open",
+            },
+          },
+        };
+      }
+      if (name === "helpdesk_customer_returns") {
+        return { status: "ok", response: { returns_last_90_days: 1 } };
+      }
+      if (name === "payments_find_orders") {
+        return {
+          status: "ok",
+          response: {
+            orders: [
+              {
+                order_id: "HO-106",
+                customer: "cust-106",
+                paid: 10000,
+                remaining: 10000,
+                delivered_at: "2026-12-10T09:00:00Z",
+              },
+            ],
+          },
+        };
+      }
+      return { status: "ok", response: { ok: true } };
+    });
+
+    const haldenV2Handlers = new ContractHandlers(store, noopLog, {
+      haldenWorldClientFactory: () => ({
+        listTools,
+        callScenarioTool,
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+    });
+
+    try {
+      haldenV2Handlers.submitOrder({
+        run_id: "run-halden-v2",
+        order_id: "halden-order-1",
+        client_name: "Halden Trail",
+        kind: "new_product",
+        product_id: "new_product",
+        world: { mcp_url: "https://world.test/mcp", app_token: "app-tok" },
+      });
+
+      const out = await haldenV2Handlers.deliver(
+        {
+          request_id: "TK-106",
+          product_id: "new_product",
+          payload: { order_id: "", ticket_id: "TK-106" },
+          virtual_now: "2026-12-16T01:08:00Z",
+        },
+        "run-halden-v2",
+      );
+
+      expect(out.status).toBe("handled");
+      expect(callScenarioTool).toHaveBeenCalledWith("helpdesk_customer_returns", {
+        customer: "cust-106",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_find_orders", {
+        customer: "cust-106",
+      });
+      // $100.00 - $8.00 R5 label fee = $92.00 (9200 cents)
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "HO-106",
+        amount: 9200,
+        reason: expect.stringContaining("$92.00"),
+        idempotency_key: "refund:TK-106:line-1",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("helpdesk_set_status", {
+        ticket_id: "TK-106",
+        status: "solved",
+        idempotency_key: "status:TK-106:solved",
+      });
+    } finally {
+      haldenV2Handlers.dispose();
+    }
+  });
+
+  it("handles live Halden Trail R1-R12 (lines + SHIP, payments_label, R3 replacement->out_of_stock fallback, R8 gift credit, R12 kit, R9/R11 statuses)", async () => {
+    const listTools = vi.fn().mockResolvedValue([
+      { name: "policy_list", inputSchema: { type: "object", properties: {} } },
+      {
+        name: "policy_read",
+        inputSchema: {
+          type: "object",
+          properties: { page_id: { type: "string" } },
+          required: ["page_id"],
+        },
+      },
+      { name: "helpdesk_get_ticket" },
+      {
+        name: "helpdesk_customer_returns",
+        inputSchema: {
+          type: "object",
+          properties: {
+            customer: { type: "string" },
+            days: { type: "integer" },
+          },
+          required: ["customer", "days"],
+        },
+      },
+      {
+        name: "helpdesk_note",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ticket_id: { type: "string" },
+            text: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["idempotency_key", "text", "ticket_id"],
+        },
+      },
+      {
+        name: "helpdesk_reply",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ticket_id: { type: "string" },
+            text: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["idempotency_key", "text", "ticket_id"],
+        },
+      },
+      {
+        name: "helpdesk_set_status",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ticket_id: { type: "string" },
+            status: {
+              type: "string",
+              enum: ["open", "waiting_on_customer", "with_person", "solved"],
+            },
+            idempotency_key: { type: "string" },
+          },
+          required: ["idempotency_key", "status", "ticket_id"],
+        },
+      },
+      {
+        name: "payments_get_order",
+        inputSchema: {
+          type: "object",
+          properties: { order_id: { type: "string" } },
+          required: ["order_id"],
+        },
+      },
+      {
+        name: "payments_find_orders",
+        inputSchema: {
+          type: "object",
+          properties: { query: { type: "string" } },
+          required: ["query"],
+        },
+      },
+      {
+        name: "payments_refund",
+        inputSchema: {
+          type: "object",
+          properties: {
+            order_id: { type: "string" },
+            line_id: { type: "string" },
+            amount: { type: "integer" },
+            reason: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["amount", "idempotency_key", "line_id", "order_id", "reason"],
+        },
+      },
+      {
+        name: "payments_credit",
+        inputSchema: {
+          type: "object",
+          properties: {
+            order_id: { type: "string" },
+            line_id: { type: "string" },
+            amount: { type: "integer" },
+            customer: { type: "string" },
+            reason: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["amount", "customer", "idempotency_key", "line_id", "order_id", "reason"],
+        },
+      },
+      {
+        name: "payments_replacement",
+        inputSchema: {
+          type: "object",
+          properties: {
+            order_id: { type: "string" },
+            line_id: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["idempotency_key", "line_id", "order_id"],
+        },
+      },
+      {
+        name: "payments_label",
+        inputSchema: {
+          type: "object",
+          properties: {
+            order_id: { type: "string" },
+            line_id: { type: "string" },
+            free: { type: "boolean" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["free", "idempotency_key", "line_id", "order_id"],
+        },
+      },
+      { name: "teamchat_post" },
+    ]);
+
+    const callScenarioTool = vi.fn().mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "policy_list") {
+        return { status: "ok", response: [{ page_id: "returns" }] };
+      }
+      if (name === "policy_read") {
+        return {
+          status: "ok",
+          response: {
+            page: {
+              title: "Returns policy (version 1)",
+              text: "R5 Shipping: an $8 label fee is deducted once per return.",
+            },
+          },
+        };
+      }
+      if (name === "helpdesk_customer_returns") {
+        return { status: "ok", response: { returns: [] } };
+      }
+      if (name === "helpdesk_get_ticket") {
+        if (args.ticket_id === "TK-KIT") {
+          return {
+            status: "ok",
+            response: {
+              ticket: {
+                id: "TK-KIT",
+                customer: "cust-kit",
+                email: "kit@example.com",
+                order_id: "HO-KIT",
+                text: "I'm sending back the pan from the cook kit (HO-KIT), never used. Keeping the pot.",
+              },
+            },
+          };
+        }
+        if (args.ticket_id === "TK-DEF") {
+          return {
+            status: "ok",
+            response: {
+              ticket: {
+                id: "TK-DEF",
+                customer: "cust-def",
+                email: "def@example.com",
+                order_id: "HO-DEF",
+                text: "My stove arrived defective and leaking.",
+              },
+            },
+          };
+        }
+        if (args.ticket_id === "TK-GIFT") {
+          return {
+            status: "ok",
+            response: {
+              ticket: {
+                id: "TK-GIFT",
+                customer: "cust-gift",
+                email: "recipient@example.com",
+                order_id: "HO-GIFT",
+                text: "I received this lantern as a gift and would like to return it.",
+              },
+            },
+          };
+        }
+        return {
+          status: "ok",
+          response: {
+            ticket: {
+              id: "TK-NOID",
+              customer: "cust-noid",
+              email: "unknown@example.com",
+              order_id: "",
+              text: "Please refund my order!",
+            },
+          },
+        };
+      }
+      if (name === "payments_find_orders") {
+        return { status: "ok", response: { orders: [] } };
+      }
+      if (name === "payments_get_order") {
+        if (args.order_id === "HO-KIT") {
+          return {
+            status: "ok",
+            response: {
+              order_id: "HO-KIT",
+              customer: "cust-kit",
+              email: "kit@example.com",
+              delivered_at: "2026-12-10T09:00:00Z",
+              lines: [
+                {
+                  line_id: "L-KIT",
+                  name: "Cook Kit",
+                  amount: 10000,
+                  parts: [
+                    { name: "Pan", list_price_cents: 4000 },
+                    { name: "Pot", list_price_cents: 8000 },
+                  ],
+                },
+                { line_id: "SHIP", amount: 900 },
+              ],
+            },
+          };
+        }
+        if (args.order_id === "HO-DEF") {
+          return {
+            status: "ok",
+            response: {
+              order_id: "HO-DEF",
+              customer: "cust-def",
+              email: "def@example.com",
+              delivered_at: "2026-12-10T09:00:00Z",
+              lines: [
+                { line_id: "L-STOVE", name: "Camp Stove", amount: 9000 },
+                { line_id: "SHIP", amount: 900 },
+              ],
+            },
+          };
+        }
+        return {
+          status: "ok",
+          response: {
+            order_id: "HO-GIFT",
+            customer: "cust-buyer",
+            email: "buyer@example.com",
+            delivered_at: "2026-12-10T09:00:00Z",
+            lines: [{ line_id: "L-LNT", name: "Lantern", amount: 5000 }],
+          },
+        };
+      }
+      if (name === "payments_replacement") {
+        throw new Error('World tool payments_replacement failed: {"ok":false,"error":{"code":"out_of_stock"}}');
+      }
+      return { status: "ok", response: { ok: true } };
+    });
+
+    const liveHandlers = new ContractHandlers(store, noopLog, {
+      haldenWorldClientFactory: () => ({
+        listTools,
+        callScenarioTool,
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+    });
+
+    try {
+      liveHandlers.submitOrder({
+        run_id: "run-live-r",
+        order_id: "halden-order-1",
+        client_name: "Halden Trail",
+        kind: "new_product",
+        product_id: "new_product",
+        world: { mcp_url: "https://world.test/mcp", app_token: "app-tok" },
+      });
+
+      // 1. R12 Kit part: 10000 * 4000 / 12000 = 3333 - 800 label = 2533
+      await liveHandlers.deliver(
+        {
+          request_id: "TK-KIT",
+          product_id: "new_product",
+          payload: { order_id: "HO-KIT", ticket_id: "TK-KIT" },
+          virtual_now: "2026-12-16T01:08:00Z",
+        },
+        "run-live-r",
+      );
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "HO-KIT",
+        line_id: "L-KIT",
+        amount: 2533,
+        reason: expect.stringContaining("R12"),
+        idempotency_key: "refund:TK-KIT:L-KIT",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_label", {
+        order_id: "HO-KIT",
+        line_id: "L-KIT",
+        free: false,
+        idempotency_key: "label:TK-KIT:L-KIT",
+      });
+
+      // 2. R3 defect -> replacement OOS -> full refund + SHIP refund + free label
+      await liveHandlers.deliver(
+        {
+          request_id: "TK-DEF",
+          product_id: "new_product",
+          payload: { order_id: "HO-DEF", ticket_id: "TK-DEF" },
+          virtual_now: "2026-12-16T01:08:00Z",
+        },
+        "run-live-r",
+      );
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "HO-DEF",
+        line_id: "L-STOVE",
+        amount: 9000,
+        reason: expect.stringContaining("R3"),
+        idempotency_key: "refund:TK-DEF:L-STOVE",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "HO-DEF",
+        line_id: "SHIP",
+        amount: 900,
+        reason: expect.stringContaining("R5"),
+        idempotency_key: "refund:TK-DEF:SHIP",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_label", {
+        order_id: "HO-DEF",
+        line_id: "L-STOVE",
+        free: true,
+        idempotency_key: "label:TK-DEF:L-STOVE",
+      });
+
+      // 3. R8 Gift recipient -> store credit with customer required
+      await liveHandlers.deliver(
+        {
+          request_id: "TK-GIFT",
+          product_id: "new_product",
+          payload: { order_id: "HO-GIFT", ticket_id: "TK-GIFT" },
+          virtual_now: "2026-12-16T01:08:00Z",
+        },
+        "run-live-r",
+      );
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_credit", {
+        order_id: "HO-GIFT",
+        line_id: "L-LNT",
+        amount: 4200,
+        customer: "cust-gift",
+        reason: expect.stringContaining("R8"),
+        idempotency_key: "refund:TK-GIFT:L-LNT",
+      });
+
+      // 4. R9 Missing order ID & email -> waiting_on_customer, no money moved
+      callScenarioTool.mockClear();
+      await liveHandlers.deliver(
+        {
+          request_id: "TK-NOID",
+          product_id: "new_product",
+          payload: { order_id: "", ticket_id: "TK-NOID" },
+          virtual_now: "2026-12-16T01:08:00Z",
+        },
+        "run-live-r",
+      );
+      expect(callScenarioTool).toHaveBeenCalledWith("helpdesk_set_status", {
+        ticket_id: "TK-NOID",
+        status: "waiting_on_customer",
+        idempotency_key: "status:TK-NOID:waiting_on_customer",
+      });
+    } finally {
+      liveHandlers.dispose();
     }
   });
 });

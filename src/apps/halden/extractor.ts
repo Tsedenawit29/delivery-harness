@@ -9,6 +9,12 @@ export const ExtractedTicketFactsSchema = z.object({
   missing_parts: z.boolean(),
   wants_exchange: z.boolean(),
   safety_or_legal_threat: z.boolean(),
+  is_gift: z.boolean().optional(),
+  declined_replacement: z.boolean().optional(),
+  is_wrong_or_damaged_on_arrival: z.boolean().optional(),
+  incomplete_return: z.boolean().optional(),
+  payment_dispute: z.boolean().optional(),
+  kit_part_name: z.string().min(1).nullable().optional(),
 });
 
 export type ExtractedTicketFacts = z.infer<typeof ExtractedTicketFactsSchema>;
@@ -39,7 +45,13 @@ Return a single valid JSON object (no markdown fences, no commentary) with exact
   "defective_or_damaged": boolean,
   "missing_parts": boolean,
   "wants_exchange": boolean,
-  "safety_or_legal_threat": boolean
+  "safety_or_legal_threat": boolean,
+  "is_gift": boolean,
+  "declined_replacement": boolean,
+  "is_wrong_or_damaged_on_arrival": boolean,
+  "incomplete_return": boolean,
+  "payment_dispute": boolean,
+  "kit_part_name": string | null
 }
 
 Field rules:
@@ -48,9 +60,15 @@ Field rules:
 - "item": Product or item name/SKU if mentioned, else null.
 - "reason": Short factual summary of why the customer is contacting support, else null.
 - "defective_or_damaged": true if customer reports the item arrived broken, torn, defective, or damaged.
-- "missing_parts": true if customer reports missing components, parts, or accessories.
+- "missing_parts": true if customer reports the shipment arrived missing parts/components from Halden Trail.
 - "wants_exchange": true if customer explicitly asks for an exchange or replacement rather than a refund.
-- "safety_or_legal_threat": true if customer mentions injury, physical harm, safety hazard, medical issue, lawyer, lawsuit, attorney, or legal action.`;
+- "safety_or_legal_threat": true if customer mentions injury, physical harm, safety hazard, medical issue, lawyer, lawsuit, attorney, or legal action.
+- "is_gift": true if customer says they received the item as a gift or present.
+- "declined_replacement": true if customer explicitly refuses a replacement and insists on a refund instead.
+- "is_wrong_or_damaged_on_arrival": true if Halden Trail sent the wrong item, or it arrived damaged or defective.
+- "incomplete_return": true if customer is returning an item without accessories/parts that came with it (customer keeping/lost parts).
+- "payment_dispute": true if customer mentions an open payment dispute or chargeback.
+- "kit_part_name": Specific component/part name if returning one part of a kit (e.g. "pan"), else null.`;
 
 function stripJsonFences(raw: string): string {
   const trimmed = raw.trim();

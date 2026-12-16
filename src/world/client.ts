@@ -1,3 +1,5 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { parseToolResultPayload } from "../relay/client.js";
 import type { LoggerFn } from "../contract/handlers.js";
@@ -33,7 +35,13 @@ export interface WorldToolLike {
   callScenarioTool<T = unknown>(name: string, args?: Record<string, unknown>): Promise<T>;
 }
 
-export type HelpdeskTicketStatus = "open" | "pending" | "solved" | "closed";
+export type HelpdeskTicketStatus =
+  | "open"
+  | "waiting_on_customer"
+  | "with_person"
+  | "pending"
+  | "solved"
+  | "closed";
 
 const defaultLogger: LoggerFn = (level, event, data) => {
   process.stderr.write(
@@ -246,7 +254,7 @@ export function isHttp503Error(err: unknown): boolean {
   }
 
   const message = err instanceof Error ? err.message : String(err);
-  return /\b503\b|service unavailable/i.test(message);
+  return /\b503\b|service[_\s]unavailable/i.test(message);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -309,6 +317,27 @@ export class WorldClient {
       tool_names: tools.map((t) => t.name),
       schemas,
     });
+
+    if (!this.mcpUrl.includes("world.test")) {
+      try {
+        const outPath = join(process.cwd(), "data", "world_tools.json");
+        mkdirSync(dirname(outPath), { recursive: true });
+        let existing: Record<string, unknown> = {};
+        try {
+          existing = JSON.parse(readFileSync(outPath, "utf8")) as Record<string, unknown>;
+        } catch {
+          existing = {};
+        }
+        existing[`tools_${tools.length}`] = {
+          updated_at: new Date().toISOString(),
+          tool_names: tools.map((t) => t.name),
+          schemas,
+        };
+        writeFileSync(outPath, `${JSON.stringify(existing, null, 2)}\n`, "utf8");
+      } catch {
+        // Ignore diagnostic file write failures
+      }
+    }
   }
 
   async close(): Promise<void> {
@@ -383,7 +412,11 @@ export class WorldClient {
             delay_ms: delayMs,
             error: err instanceof Error ? err.message : String(err),
           });
-          await this.close();
+          // Only tear down the MCP session on transport/HTTP errors, not application-level tool JSON errors
+          const errMessage = err instanceof Error ? err.message : String(err);
+          if (!errMessage.startsWith(`World tool ${name} failed:`)) {
+            await this.close();
+          }
           await sleep(delayMs);
           continue;
         }

@@ -75,20 +75,26 @@ export function formatCustomerReply(decision: PolicyDecision): string {
   let body: string;
   switch (decision.action) {
     case "refund":
-      body = `We have processed a refund of ${amountText} for order ${decision.order_id ?? ""} (Rules ${rulesText}).`;
+      body = `We have processed a refund of ${amountText} for order ${decision.order_id ?? ""} (${rulesText}).`;
       break;
     case "store_credit":
-      body = `We have issued store credit of ${amountText} for order ${decision.order_id ?? ""} (Rules ${rulesText}).`;
+      body = `We have issued store credit of ${amountText} for order ${decision.order_id ?? ""} (${rulesText}).`;
       break;
     case "exchange":
-      body = `We have initiated an exchange (value ${amountText}) for order ${decision.order_id ?? ""} (Rules ${rulesText}).`;
+      body = `We have initiated an exchange (value ${amountText}) for order ${decision.order_id ?? ""} (${rulesText}).`;
+      break;
+    case "replacement":
+      body = `We are sending a free replacement for your defective item on order ${decision.order_id ?? ""} (${rulesText}).`;
+      break;
+    case "ask_identification":
+      body = `Could you please confirm your order number or the email address used on your order so we can review your return? (${rulesText}).`;
       break;
     case "escalate":
-      body = `Your ticket has been escalated to our specialist team for priority review (Rules ${rulesText}).`;
+      body = `I am passing your ticket to a customer operations specialist for review (${rulesText}).`;
       break;
     case "reject":
     default:
-      body = `We are unable to approve this refund request: ${decision.reason} (Rules ${rulesText}).`;
+      body = `We are unable to approve this return request: ${decision.reason} (${rulesText}).`;
       break;
   }
 
