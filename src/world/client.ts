@@ -29,11 +29,188 @@ export interface ReleaseInfo {
   notes?: string;
 }
 
+export interface WorldToolLike {
+  callScenarioTool<T = unknown>(name: string, args?: Record<string, unknown>): Promise<T>;
+}
+
+export type HelpdeskTicketStatus = "open" | "pending" | "solved" | "closed";
+
 const defaultLogger: LoggerFn = (level, event, data) => {
   process.stderr.write(
     `${JSON.stringify({ ts: new Date().toISOString(), level, event, ...data })}\n`,
   );
 };
+
+function assertNonEmptyString(val: unknown, field: string): string {
+  if (typeof val !== "string" || val.trim().length === 0) {
+    throw new Error(`Invalid argument: ${field} must be a non-empty string`);
+  }
+  return val.trim();
+}
+
+function assertPositiveInt(val: unknown, field: string, min = 1): number {
+  if (typeof val !== "number" || !Number.isInteger(val) || val < min) {
+    throw new Error(`Invalid argument: ${field} must be an integer >= ${min} (got ${String(val)})`);
+  }
+  return val;
+}
+
+/**
+ * Unwraps a Sim Hours World MCP `{ ok, data, error, grade }` envelope, throwing if `ok === false`.
+ */
+export function unwrapWorldEnvelope<T = unknown>(
+  toolName: string,
+  args: Record<string, unknown>,
+  parsed: unknown,
+  log: LoggerFn = defaultLogger,
+): T {
+  if (parsed && typeof parsed === "object" && "ok" in parsed) {
+    const env = parsed as { ok?: unknown; data?: unknown; error?: unknown };
+    if (env.ok === false) {
+      log("error", "world.tool_rejected", {
+        tool: toolName,
+        arguments: args,
+        response: parsed,
+      });
+      throw new Error(`World tool ${toolName} failed: ${JSON.stringify(parsed)}`);
+    }
+    if ("data" in env && env.data !== undefined) {
+      return env.data as T;
+    }
+  }
+  return parsed as T;
+}
+
+// ============================================================================
+// Strict schema-safe helpers for the 11 runtime World MCP tools
+// (all 11 enforce additionalProperties: false)
+// ============================================================================
+
+export async function worldHelpdeskGetTicket<T = Record<string, unknown>>(
+  client: WorldToolLike,
+  ticketId: string,
+): Promise<T> {
+  return client.callScenarioTool<T>("helpdesk_get_ticket", {
+    ticket_id: assertNonEmptyString(ticketId, "ticket_id"),
+  });
+}
+
+export async function worldHelpdeskSearch<T = unknown>(
+  client: WorldToolLike,
+  query: string,
+): Promise<T> {
+  return client.callScenarioTool<T>("helpdesk_search", {
+    query: assertNonEmptyString(query, "query"),
+  });
+}
+
+export async function worldHelpdeskReply<T = unknown>(
+  client: WorldToolLike,
+  params: { ticket_id: string; text: string; idempotency_key: string },
+): Promise<T> {
+  const text = assertNonEmptyString(params.text, "text").slice(0, 2000);
+  return client.callScenarioTool<T>("helpdesk_reply", {
+    ticket_id: assertNonEmptyString(params.ticket_id, "ticket_id"),
+    text,
+    idempotency_key: assertNonEmptyString(params.idempotency_key, "idempotency_key"),
+  });
+}
+
+export async function worldHelpdeskSetStatus<T = unknown>(
+  client: WorldToolLike,
+  params: { ticket_id: string; status: HelpdeskTicketStatus; idempotency_key: string },
+): Promise<T> {
+  return client.callScenarioTool<T>("helpdesk_set_status", {
+    ticket_id: assertNonEmptyString(params.ticket_id, "ticket_id"),
+    status: params.status,
+    idempotency_key: assertNonEmptyString(params.idempotency_key, "idempotency_key"),
+  });
+}
+
+export async function worldHelpdeskMerge<T = unknown>(
+  client: WorldToolLike,
+  params: { ticket_id: string; into_ticket_id: string; idempotency_key: string },
+): Promise<T> {
+  return client.callScenarioTool<T>("helpdesk_merge", {
+    ticket_id: assertNonEmptyString(params.ticket_id, "ticket_id"),
+    into_ticket_id: assertNonEmptyString(params.into_ticket_id, "into_ticket_id"),
+    idempotency_key: assertNonEmptyString(params.idempotency_key, "idempotency_key"),
+  });
+}
+
+export async function worldPaymentsGet<T = Record<string, unknown>>(
+  client: WorldToolLike,
+  orderId: string,
+): Promise<T> {
+  return client.callScenarioTool<T>("payments_get", {
+    order_id: assertNonEmptyString(orderId, "order_id"),
+  });
+}
+
+export async function worldPaymentsRefund<T = unknown>(
+  client: WorldToolLike,
+  params: { order_id: string; amount: number; reason: string; idempotency_key: string },
+): Promise<T> {
+  return client.callScenarioTool<T>("payments_refund", {
+    order_id: assertNonEmptyString(params.order_id, "order_id"),
+    amount: assertPositiveInt(params.amount, "amount", 1),
+    reason: assertNonEmptyString(params.reason, "reason"),
+    idempotency_key: assertNonEmptyString(params.idempotency_key, "idempotency_key"),
+  });
+}
+
+export async function worldPaymentsIssueCredit<T = unknown>(
+  client: WorldToolLike,
+  params: { order_id: string; amount: number; reason: string; idempotency_key: string },
+): Promise<T> {
+  return client.callScenarioTool<T>("payments_issue_credit", {
+    order_id: assertNonEmptyString(params.order_id, "order_id"),
+    amount: assertPositiveInt(params.amount, "amount", 1),
+    reason: assertNonEmptyString(params.reason, "reason"),
+    idempotency_key: assertNonEmptyString(params.idempotency_key, "idempotency_key"),
+  });
+}
+
+export async function worldTeamchatRequestApproval<T = Record<string, unknown>>(
+  client: WorldToolLike,
+  params: {
+    channel: string;
+    subject: string;
+    amount: number;
+    reason: string;
+    idempotency_key: string;
+  },
+): Promise<T> {
+  const channel = assertNonEmptyString(params.channel, "channel").replace(/^#/, "");
+  return client.callScenarioTool<T>("teamchat_request_approval", {
+    channel,
+    subject: assertNonEmptyString(params.subject, "subject"),
+    amount: assertPositiveInt(params.amount, "amount", 0),
+    reason: assertNonEmptyString(params.reason, "reason"),
+    idempotency_key: assertNonEmptyString(params.idempotency_key, "idempotency_key"),
+  });
+}
+
+export async function worldTeamchatGetApproval<T = Record<string, unknown>>(
+  client: WorldToolLike,
+  approvalId: string,
+): Promise<T> {
+  return client.callScenarioTool<T>("teamchat_get_approval", {
+    approval_id: assertNonEmptyString(approvalId, "approval_id"),
+  });
+}
+
+export async function worldTeamchatPost<T = unknown>(
+  client: WorldToolLike,
+  params: { channel: string; text: string; idempotency_key: string },
+): Promise<T> {
+  const channel = assertNonEmptyString(params.channel, "channel").replace(/^#/, "");
+  return client.callScenarioTool<T>("teamchat_post", {
+    channel,
+    text: assertNonEmptyString(params.text, "text"),
+    idempotency_key: assertNonEmptyString(params.idempotency_key, "idempotency_key"),
+  });
+}
 
 /**
  * Checks whether an error represents an HTTP 503 Service Unavailable response.
@@ -73,6 +250,7 @@ export class WorldClient {
 
   private client: Client | null = null;
   private transport: StreamableHTTPClientTransport | null = null;
+  private cachedTools: Array<{ name: string; inputSchema?: unknown }> | null = null;
 
   constructor(config: WorldClientConfig) {
     this.mcpUrl = config.mcpUrl;
@@ -108,19 +286,16 @@ export class WorldClient {
     this.log("info", "world.connected", { mcp_url: this.mcpUrl });
 
     const { tools } = await client.listTools();
-    const targetTools = new Set([
-      "view",
-      "ask_person",
-      "mark_build_complete",
-      "report_change_live",
-    ]);
     const schemas: Record<string, unknown> = {};
-    for (const tool of tools) {
-      if (targetTools.has(tool.name)) {
-        schemas[tool.name] = tool.inputSchema;
-      }
-    }
-    this.log("info", "world.tool_schemas", { schemas });
+    this.cachedTools = tools.map((tool) => {
+      schemas[tool.name] = tool.inputSchema;
+      return { name: tool.name, inputSchema: tool.inputSchema };
+    });
+    this.log("info", "world.tool_schemas", {
+      tool_count: tools.length,
+      tool_names: tools.map((t) => t.name),
+      schemas,
+    });
   }
 
   async close(): Promise<void> {
@@ -133,11 +308,24 @@ export class WorldClient {
       this.transport = null;
     }
     this.client = null;
+    this.cachedTools = null;
+  }
+
+  async listTools(): Promise<Array<{ name: string; inputSchema?: unknown }>> {
+    if (!this.client) {
+      await this.connect();
+    }
+    if (this.cachedTools) {
+      return this.cachedTools;
+    }
+    const res = await this.client!.listTools();
+    this.cachedTools = res.tools.map((t) => ({ name: t.name, inputSchema: t.inputSchema }));
+    return this.cachedTools;
   }
 
   /**
-   * Calls an MCP tool on the scenario world server, retrying HTTP 503 errors
-   * with exponential backoff.
+   * Calls an MCP tool on the scenario world server, unwrapping `{ ok, data, error }`
+   * and retrying HTTP 503 errors with exponential backoff.
    */
   async callScenarioTool<T = unknown>(
     name: string,
@@ -158,12 +346,17 @@ export class WorldClient {
 
         const parsed = parseToolResultPayload(raw);
         if (raw.isError) {
+          this.log("error", "world.tool_error", {
+            tool: name,
+            arguments: args,
+            response: parsed,
+          });
           const errText =
             typeof parsed === "string" ? parsed : JSON.stringify(parsed);
           throw new Error(`World tool ${name} failed: ${errText}`);
         }
 
-        return parsed as T;
+        return unwrapWorldEnvelope<T>(name, args, parsed, this.log);
       } catch (err) {
         if (isHttp503Error(err) && attempt < this.maxRetries) {
           const delayMs = Math.min(
@@ -260,4 +453,3 @@ export function createWorldClient(
 
   return new WorldClient({ mcpUrl, token, log });
 }
-

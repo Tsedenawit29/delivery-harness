@@ -106,7 +106,18 @@ describe("RelayClient helpers and dispatch", () => {
         message_id: { type: "string" },
         ok: { type: "boolean" },
         result: { type: "object" },
-        error: { type: "string" },
+        error: {
+          anyOf: [
+            {
+              type: "object",
+              properties: {
+                code: { type: "string" },
+                message: { type: "string" },
+              },
+            },
+            { type: "null" },
+          ],
+        },
       },
       required: ["message_id", "ok"],
     };
@@ -121,7 +132,10 @@ describe("RelayClient helpers and dispatch", () => {
     ).toEqual({
       message_id: "msg-2",
       ok: false,
-      error: "boom",
+      error: {
+        code: "tool_error",
+        message: "boom",
+      },
     });
   });
 

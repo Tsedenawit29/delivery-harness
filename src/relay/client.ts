@@ -184,6 +184,20 @@ function schemaExpectsString(prop: JsonSchema | undefined): boolean {
   return false;
 }
 
+function schemaAcceptsObject(prop: JsonSchema | undefined): boolean {
+  if (!prop) {
+    return false;
+  }
+  if (prop.type === "object" || Boolean(prop.properties)) {
+    return true;
+  }
+  if (Array.isArray(prop.type) && prop.type.includes("object")) {
+    return true;
+  }
+  const variants = [...(prop.anyOf ?? []), ...(prop.oneOf ?? [])];
+  return variants.some((v) => v.type === "object" || Boolean(v.properties));
+}
+
 /**
  * Builds arguments for `endpoint_reply` matching the `inputSchema` returned by `listTools()`.
  */
@@ -208,7 +222,10 @@ export function buildReplyArgs(
     return {
       message_id: params.messageId,
       ok: false,
-      error: params.error ?? "Unknown error",
+      error: {
+        code: "tool_error",
+        message: (params.error ?? "Unknown error").slice(0, 500),
+      },
     };
   }
 
@@ -250,18 +267,22 @@ export function buildReplyArgs(
         : val;
     }
   } else {
-    const errText = params.error ?? "Unknown error";
+    const errMessage = (params.error ?? "Unknown error").slice(0, 500);
+    const errObj = {
+      code: "tool_error",
+      message: errMessage,
+    };
     if (errorKey) {
-      args[errorKey] = schemaExpectsString(props[errorKey]) || props[errorKey]?.type !== "object"
-        ? errText
-        : { message: errText };
+      args[errorKey] =
+        schemaExpectsString(props[errorKey]) && !schemaAcceptsObject(props[errorKey])
+          ? errMessage
+          : errObj;
     }
     const required = schema?.required ?? [];
     if (outputKey && (required.includes(outputKey) || !errorKey)) {
-      const errPayload = { error: errText };
       args[outputKey] = schemaExpectsString(props[outputKey])
-        ? JSON.stringify(errPayload)
-        : errPayload;
+        ? JSON.stringify(errObj)
+        : errObj;
     }
   }
 
@@ -444,7 +465,7 @@ export class RelayClient {
           case "order_status":
             return this.handlers.orderStatus(args);
           case "deliver":
-            return this.handlers.deliver(
+            return await this.handlers.deliver(
               args,
               typeof item.run_id === "string" ? item.run_id : undefined,
             );
