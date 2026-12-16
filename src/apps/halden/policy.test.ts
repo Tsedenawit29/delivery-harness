@@ -4,6 +4,8 @@ import {
   daysSinceDelivery,
   evaluateRefundPolicy,
   HALDEN_V1_POLICY_CONFIG,
+  mergePolicyConfig,
+  parseV2PolicyOverrides,
   type OrderRecordForPolicy,
 } from "./policy.js";
 
@@ -27,7 +29,6 @@ function baseOrder(overrides: Partial<OrderRecordForPolicy> = {}): OrderRecordFo
     customer_email: "alex@example.com",
     delivered_at: "2026-01-01T12:00:00Z",
     shipping_cents: 1_000,
-    is_holiday_window: false,
     items: [
       {
         line_id: "line-1",
@@ -297,6 +298,69 @@ describe("Halden Trail v1 Policy Engine (E1–E10)", () => {
     expect(exchange.action).toBe("exchange");
     expect(exchange.amount_cents).toBe(12_000);
     expect(exchange.rules).toContain("R9");
+  });
+
+  it("halden-change-1 v2 overrides: Nov 15-Dec 31 45-day window, +10% bonus after label fee, $150 approval threshold", () => {
+    const overrides = parseV2PolicyOverrides(
+      "Orders delivered Nov 15-Dec 31 get a 45-day full-refund window (others 30 days). Late-return store credit gets a +10% bonus applied after deducting the $8 label fee. Approval threshold drops to $150.",
+    );
+    const v2Config = mergePolicyConfig(HALDEN_V1_POLICY_CONFIG, overrides);
+
+    expect(v2Config.holidayWindowDays).toBe(45);
+    expect(v2Config.returnWindowDays).toBe(30);
+    expect(v2Config.lateCreditBonusPct).toBe(10);
+    expect(v2Config.labelFeeCents).toBe(800);
+    expect(v2Config.approvalLimitCents).toBe(15_000);
+
+    // 1. Holiday delivery (Nov 20) at day 40 -> full refund, and $150.01 requires approval under $150 limit
+    const holidayDecision = evaluateRefundPolicy(
+      {
+        ticket_id: "t-v2-holiday",
+        virtual_now: "2025-12-30T09:00:00Z", // day 40 after Nov 20
+        facts: baseFacts(),
+        order: baseOrder({
+          delivered_at: "2025-11-20T12:00:00Z",
+          items: [
+            {
+              line_id: "line-1",
+              name: "Trail Boots",
+              unit_price_cents: 15_001,
+              quantity: 1,
+            },
+          ],
+        }),
+      },
+      v2Config,
+    );
+    expect(holidayDecision.action).toBe("refund");
+    expect(holidayDecision.amount_cents).toBe(15_001);
+    expect(holidayDecision.requires_approval).toBe(true);
+    expect(holidayDecision.rules).toEqual(expect.arrayContaining(["R4", "R11"]));
+
+    // 2. Non-holiday late return (day 35): $100.00 - $8.00 label fee = $92.00 + 10% ($9.20) = $101.20 (10120 cents)
+    const lateDecision = evaluateRefundPolicy(
+      {
+        ticket_id: "t-v2-late",
+        virtual_now: "2026-02-05T09:00:00Z",
+        facts: baseFacts(),
+        order: baseOrder({
+          delivered_at: "2026-01-01T12:00:00Z",
+          items: [
+            {
+              line_id: "line-1",
+              name: "Trail Boots",
+              unit_price_cents: 10_000,
+              quantity: 1,
+            },
+          ],
+        }),
+      },
+      v2Config,
+    );
+    expect(lateDecision.action).toBe("store_credit");
+    expect(lateDecision.label_fee_cents).toBe(800);
+    expect(lateDecision.bonus_credit_cents).toBe(920);
+    expect(lateDecision.amount_cents).toBe(10_120);
   });
 });
 

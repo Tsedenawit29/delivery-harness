@@ -1,11 +1,22 @@
 import type { LoggerFn } from "../../contract/handlers.js";
 import type { HarnessStore, WorldConfig } from "../../storage/db.js";
-import { createWorldClient } from "../../world/client.js";
+import {
+  createWorldClient,
+  unwrapWorldEnvelope,
+  worldHelpdeskReply,
+  worldHelpdeskSetStatus,
+  worldPaymentsGet,
+  worldPaymentsIssueCredit,
+  worldPaymentsRefund,
+  worldTeamchatPost,
+  worldTeamchatRequestApproval,
+} from "../../world/client.js";
 import {
   extractTicketFacts,
   type ExtractedTicketFacts,
   type ExtractorOptions,
 } from "./extractor.js";
+import { normalizeWorldOrder } from "./handler.js";
 import {
   evaluateRefundPolicy,
   HALDEN_V1_POLICY_CONFIG,
@@ -135,28 +146,29 @@ export class HaldenRefundService {
 
       if (decision.requires_approval) {
         const approvalIdempotencyKey = `approval:${ticket.ticket_id}`;
-        const approvalRes = await worldClient.callScenarioTool<Record<string, unknown>>(
-          "teamchat_request_approval",
-          {
-            idempotency_key: approvalIdempotencyKey,
-            channel: "#refund-approvals",
-            ticket_id: ticket.ticket_id,
-            order_id: decision.order_id,
-            amount_cents: decision.amount_cents,
-            rules: decision.rules,
-            summary: decision.reason,
-          },
-        );
+        const approvalRes = await worldTeamchatRequestApproval(worldClient, {
+          channel: "refund-approvals",
+          subject: `Refund approval for ${ticket.ticket_id} (${decision.order_id ?? "no-order"})`,
+          amount: decision.amount_cents,
+          reason: decision.reason,
+          idempotency_key: approvalIdempotencyKey,
+        });
 
+        const unwrappedApproval = unwrapWorldEnvelope<Record<string, unknown>>(
+          "teamchat_request_approval",
+          { idempotency_key: approvalIdempotencyKey },
+          approvalRes,
+          this.log,
+        );
         const approvalId =
-          typeof approvalRes?.approval_id === "string"
-            ? approvalRes.approval_id
+          typeof unwrappedApproval?.approval_id === "string"
+            ? unwrappedApproval.approval_id
             : approvalIdempotencyKey;
 
-        await worldClient.callScenarioTool("helpdesk_add_note", {
+        await worldHelpdeskSetStatus(worldClient, {
           ticket_id: ticket.ticket_id,
-          internal: true,
-          body: `Pending supervisor approval in #refund-approvals (${approvalId}): ${decision.reason}`,
+          status: "pending",
+          idempotency_key: `status:${ticket.ticket_id}:pending`,
         });
 
         this.store.savePendingApproval({
@@ -177,7 +189,7 @@ export class HaldenRefundService {
 
         return {
           status: "deferred",
-          summary: `Deferred pending #refund-approvals (${approvalId}): ${decision.reason}`.slice(
+          summary: `Deferred pending refund-approvals (${approvalId}): ${decision.reason}`.slice(
             0,
             2000,
           ),
@@ -261,19 +273,29 @@ export class HaldenRefundService {
     worldClient: WorldToolRunner,
     decision: PolicyDecision,
   ): Promise<void> {
-    if (decision.action === "refund" && decision.amount_cents > 0) {
-      const refundIdempotencyKey = `refund:${decision.ticket_id}:${decision.line_id}`;
-      await worldClient.callScenarioTool("payments_refund", {
-        idempotency_key: refundIdempotencyKey,
+    if (decision.action === "refund" && decision.amount_cents > 0 && decision.order_id) {
+      await worldPaymentsRefund(worldClient, {
         order_id: decision.order_id,
-        line_id: decision.line_id,
-        amount_cents: decision.amount_cents,
+        amount: decision.amount_cents,
+        reason: decision.reason,
+        idempotency_key: `refund:${decision.ticket_id}:${decision.line_id}`,
+      });
+    } else if (
+      (decision.action === "store_credit" || decision.action === "exchange") &&
+      decision.amount_cents > 0 &&
+      decision.order_id
+    ) {
+      await worldPaymentsIssueCredit(worldClient, {
+        order_id: decision.order_id,
+        amount: decision.amount_cents,
+        reason: decision.reason,
+        idempotency_key: `refund:${decision.ticket_id}:${decision.line_id}`,
       });
     } else if (decision.action === "escalate") {
-      await worldClient.callScenarioTool("helpdesk_add_note", {
-        ticket_id: decision.ticket_id,
-        internal: true,
-        body: `Escalated to ${decision.escalation_channel ?? "#safety-legal"}: ${decision.reason}`,
+      await worldTeamchatPost(worldClient, {
+        channel: (decision.escalation_channel ?? "refund-approvals").replace(/^#/, ""),
+        text: `Escalation for ${decision.ticket_id} (order ${decision.order_id ?? "unknown"}): ${decision.reason}`,
+        idempotency_key: `escalate:${decision.ticket_id}`,
       });
     }
 
@@ -285,12 +307,16 @@ export class HaldenRefundService {
     decision: PolicyDecision,
   ): Promise<void> {
     const replyText = formatCustomerReply(decision);
-    await worldClient.callScenarioTool("helpdesk_reply", {
+    await worldHelpdeskReply(worldClient, {
       ticket_id: decision.ticket_id,
-      body: replyText,
+      text: replyText,
+      idempotency_key: `reply:${decision.ticket_id}`,
     });
-    await worldClient.callScenarioTool("helpdesk_solve", {
+    const isRoutineClosed = decision.action !== "escalate";
+    await worldHelpdeskSetStatus(worldClient, {
       ticket_id: decision.ticket_id,
+      status: isRoutineClosed ? "closed" : "open",
+      idempotency_key: `status:${decision.ticket_id}:${isRoutineClosed ? "closed" : "open"}`,
     });
   }
 
@@ -299,14 +325,8 @@ export class HaldenRefundService {
     orderNumber: string,
   ): Promise<OrderRecordForPolicy | null> {
     try {
-      const res = await worldClient.callScenarioTool<Record<string, unknown>>(
-        "orders_get",
-        { order_id: orderNumber },
-      );
-      if (res && typeof res === "object" && "order_id" in res) {
-        return res as unknown as OrderRecordForPolicy;
-      }
-      return null;
+      const res = await worldPaymentsGet(worldClient, orderNumber);
+      return normalizeWorldOrder(res, orderNumber);
     } catch {
       return null;
     }

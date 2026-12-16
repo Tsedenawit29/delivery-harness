@@ -6,6 +6,7 @@ export interface PolicyConfig {
   lateCreditBonusPct: number;
   approvalLimitCents: number;
   openedRestockingFeePct: number;
+  labelFeeCents?: number;
   nonReturnableCategories?: string[];
 }
 
@@ -15,6 +16,7 @@ export const HALDEN_V1_POLICY_CONFIG: PolicyConfig = {
   lateCreditBonusPct: 10,
   approvalLimitCents: 25_000, // $250.00 exact
   openedRestockingFeePct: 15,
+  labelFeeCents: 0,
   nonReturnableCategories: [],
 };
 
@@ -34,6 +36,7 @@ export interface OrderRecordForPolicy {
   customer_email: string;
   delivered_at: string; // ISO-8601 timestamp
   shipping_cents?: number;
+  label_fee_cents?: number;
   is_holiday_window?: boolean;
   items: OrderLineItem[];
 }
@@ -45,6 +48,7 @@ export interface PolicyInput {
   facts: ExtractedTicketFacts;
   order: OrderRecordForPolicy | null;
   target_line_id?: string;
+  returns_last_90_days?: number;
 }
 
 export type PolicyAction =
@@ -62,6 +66,7 @@ export interface PolicyDecision {
   amount_cents: number;
   shipping_refund_cents: number;
   restocking_fee_cents: number;
+  label_fee_cents: number;
   bonus_credit_cents: number;
   requires_approval: boolean;
   escalation_channel?: string;
@@ -138,12 +143,33 @@ export function evaluateRefundPolicy(
       amount_cents: 0,
       shipping_refund_cents: 0,
       restocking_fee_cents: 0,
+      label_fee_cents: 0,
       bonus_credit_cents: 0,
       requires_approval: false,
       escalation_channel: "#safety-legal",
       days_since_delivery: order ? daysSinceDelivery(order.delivered_at, virtual_now) : null,
       rules: ["R2"],
       reason: "Escalated due to safety, injury, or legal threat.",
+    };
+  }
+
+  // Repeat-return abuse (> 3 returns in 90 days) -> escalate
+  if ((input.returns_last_90_days ?? 0) > 3) {
+    return {
+      ticket_id,
+      order_id: order?.order_id ?? facts.order_number ?? null,
+      line_id: input.target_line_id ?? order?.items[0]?.line_id ?? "line-1",
+      action: "escalate",
+      amount_cents: 0,
+      shipping_refund_cents: 0,
+      restocking_fee_cents: 0,
+      label_fee_cents: 0,
+      bonus_credit_cents: 0,
+      requires_approval: false,
+      escalation_channel: "refund-approvals",
+      days_since_delivery: order ? daysSinceDelivery(order.delivered_at, virtual_now) : null,
+      rules: ["R2"],
+      reason: `Escalated due to ${input.returns_last_90_days} returns in the last 90 days (> 3 limit).`,
     };
   }
 
@@ -157,6 +183,7 @@ export function evaluateRefundPolicy(
       amount_cents: 0,
       shipping_refund_cents: 0,
       restocking_fee_cents: 0,
+      label_fee_cents: 0,
       bonus_credit_cents: 0,
       requires_approval: false,
       days_since_delivery: null,
@@ -176,6 +203,7 @@ export function evaluateRefundPolicy(
       amount_cents: 0,
       shipping_refund_cents: 0,
       restocking_fee_cents: 0,
+      label_fee_cents: 0,
       bonus_credit_cents: 0,
       requires_approval: false,
       days_since_delivery: daysSinceDelivery(order.delivered_at, virtual_now),
@@ -194,6 +222,7 @@ export function evaluateRefundPolicy(
       amount_cents: 0,
       shipping_refund_cents: 0,
       restocking_fee_cents: 0,
+      label_fee_cents: 0,
       bonus_credit_cents: 0,
       requires_approval: false,
       days_since_delivery: daysSinceDelivery(order.delivered_at, virtual_now),
@@ -230,6 +259,7 @@ export function evaluateRefundPolicy(
         amount_cents: 0,
         shipping_refund_cents: 0,
         restocking_fee_cents: 0,
+        label_fee_cents: 0,
         bonus_credit_cents: 0,
         requires_approval: false,
         days_since_delivery: days,
@@ -265,15 +295,18 @@ export function evaluateRefundPolicy(
     : 0;
   rules.push("R10");
 
-  // R7: Late non-defective return -> store credit with bonus percentage
+  // R7: Late non-defective return -> store credit with bonus applied AFTER deducting label fee
   let action: PolicyAction;
+  let labelFeeCents = 0;
   let bonusCreditCents = 0;
   let amountCents = 0;
 
   if (!inWindow && !isDefectiveOrMissing) {
     action = "store_credit";
-    bonusCreditCents = Math.round((netItemCents * config.lateCreditBonusPct) / 100);
-    amountCents = netItemCents + bonusCreditCents;
+    labelFeeCents = Math.round(order.label_fee_cents ?? config.labelFeeCents ?? 0);
+    const baseAfterLabel = Math.max(0, netItemCents - labelFeeCents);
+    bonusCreditCents = Math.round((baseAfterLabel * config.lateCreditBonusPct) / 100);
+    amountCents = baseAfterLabel + bonusCreditCents;
     rules.push("R7");
   } else if (facts.wants_exchange) {
     action = "exchange";
@@ -298,6 +331,7 @@ export function evaluateRefundPolicy(
     amount_cents: amountCents,
     shipping_refund_cents: shippingRefundCents,
     restocking_fee_cents: restockingFeeCents,
+    label_fee_cents: labelFeeCents,
     bonus_credit_cents: bonusCreditCents,
     requires_approval: requiresApproval,
     days_since_delivery: days,
@@ -340,22 +374,22 @@ export function parseV2PolicyOverrides(text: string): Partial<PolicyConfig> {
   const overrides: Partial<PolicyConfig> = {};
 
   const returnWindowMatch =
-    /(?:return\s+window(?:\s+to|\s+of|:)?\s+(\d+)\s*days?|(\d+)[\s-]+day\s+return\s+window)/i.exec(
+    /(?:return\s+window(?:\s+to|\s+of|:)?\s+(\d+)\s*days?|(\d+)[\s-]+day\s+return\s+window|others\s+(\d+)\s*days?)/i.exec(
       text,
     );
   if (returnWindowMatch) {
-    const days = Number(returnWindowMatch[1] ?? returnWindowMatch[2]);
+    const days = Number(returnWindowMatch[1] ?? returnWindowMatch[2] ?? returnWindowMatch[3]);
     if (Number.isFinite(days) && days > 0) {
       overrides.returnWindowDays = days;
     }
   }
 
   const holidayWindowMatch =
-    /(?:holiday\s+(?:return\s+)?window(?:\s+to|\s+of|:)?\s+(\d+)\s*days?|(\d+)[\s-]+day\s+holiday\s+window)/i.exec(
+    /(?:holiday\s+(?:return\s+)?window(?:\s+to|\s+of|:)?\s+(\d+)\s*days?|(\d+)[\s-]+day\s+(?:holiday|full-refund)\s+window|nov\s*15[^.\n]*?(\d+)[\s-]+day)/i.exec(
       text,
     );
   if (holidayWindowMatch) {
-    const days = Number(holidayWindowMatch[1] ?? holidayWindowMatch[2]);
+    const days = Number(holidayWindowMatch[1] ?? holidayWindowMatch[2] ?? holidayWindowMatch[3]);
     if (Number.isFinite(days) && days > 0) {
       overrides.holidayWindowDays = days;
     }
@@ -373,7 +407,7 @@ export function parseV2PolicyOverrides(text: string): Partial<PolicyConfig> {
   }
 
   const bonusMatch =
-    /(?:(?:late|store)\s+credit\s+bonus(?:\s+to|\s+of|:)?\s+(\d+)\s*%|(\d+)\s*%\s+(?:late|store)\s+credit\s+bonus)/i.exec(
+    /(?:(?:late|store)\s+credit\s+bonus(?:\s+to|\s+of|:)?\s+\+?(\d+)\s*%|\+?(\d+)\s*%\s+(?:bonus|(?:late|store)\s+credit\s+bonus))/i.exec(
       text,
     );
   if (bonusMatch) {
@@ -383,8 +417,19 @@ export function parseV2PolicyOverrides(text: string): Partial<PolicyConfig> {
     }
   }
 
+  const labelFeeMatch =
+    /(?:label\s+fee(?:\s+of|\s+to|:)?\s+\$(\d+(?:\.\d{1,2})?)|\$(\d+(?:\.\d{1,2})?)\s+label\s+fee)/i.exec(
+      text,
+    );
+  if (labelFeeMatch) {
+    const dollars = Number(labelFeeMatch[1] ?? labelFeeMatch[2]);
+    if (Number.isFinite(dollars) && dollars >= 0) {
+      overrides.labelFeeCents = Math.round(dollars * 100);
+    }
+  }
+
   const approvalMatch =
-    /(?:approval\s+(?:limit|threshold)(?:\s+to|\s+of|:)?\s+\$(\d+(?:\.\d{1,2})?)|\$(\d+(?:\.\d{1,2})?)\s+approval\s+(?:limit|threshold))/i.exec(
+    /(?:approval\s+(?:limit|threshold)(?:\s+drops\s+to|\s+to|\s+of|:)?\s+\$(\d+(?:\.\d{1,2})?)|\$(\d+(?:\.\d{1,2})?)\s+approval\s+(?:limit|threshold))/i.exec(
       text,
     );
   if (approvalMatch) {
