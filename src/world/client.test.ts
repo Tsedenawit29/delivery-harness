@@ -139,4 +139,44 @@ describe("WorldClient", () => {
       createWorldClient({ mcp_url: "https://world.test/mcp" }, "factory_token", noopLog),
     ).toThrow(/factory_token.*app_token/);
   });
+
+  it("retries application-level service_unavailable responses without tearing down the client", async () => {
+    const client = new WorldClient({
+      mcpUrl: "https://world.test/mcp",
+      token: "app_tok",
+      maxRetries: 2,
+      baseDelayMs: 5,
+      maxDelayMs: 20,
+      log: noopLog,
+    });
+
+    const callTool = vi
+      .fn()
+      .mockResolvedValueOnce({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ok: false,
+              data: null,
+              error: { code: "service_unavailable", message: "try again" },
+            }),
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        content: [{ type: "text", text: JSON.stringify({ ok: true, data: { saved: true } }) }],
+      });
+
+    (client as unknown as { client: { callTool: typeof callTool } }).client = { callTool };
+
+    const res = await client.callScenarioTool("helpdesk_reply", {
+      ticket_id: "TK-1",
+      text: "Hello",
+      idempotency_key: "reply:TK-1",
+    });
+
+    expect(callTool).toHaveBeenCalledTimes(2);
+    expect(res).toEqual({ saved: true });
+  });
 });

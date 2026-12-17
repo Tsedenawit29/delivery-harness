@@ -42,6 +42,33 @@ export interface WebhookRecord {
   processed_at: string;
 }
 
+export interface PendingApprovalRecord {
+  ticket_id: string;
+  approval_id: string | null;
+  order_id: string;
+  line_id: string;
+  amount_cents: number;
+  decision_json: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProductReleaseRecord {
+  product_id: string;
+  active_version: string;
+  policy_json: string;
+  updated_at: string;
+}
+
+export interface ProcessedTicketRecord {
+  ticket_key: string;
+  run_id: string;
+  ticket_id: string;
+  response_json: string;
+  created_at: string;
+}
+
 export class HarnessStore {
   private readonly db: DatabaseSync;
 
@@ -159,6 +186,37 @@ export class HarnessStore {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_webhooks_event_id
         ON webhooks(event_id)
         WHERE event_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS pending_approvals (
+        ticket_id TEXT PRIMARY KEY,
+        approval_id TEXT,
+        order_id TEXT NOT NULL,
+        line_id TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL,
+        decision_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_pending_approvals_approval_id
+        ON pending_approvals(approval_id)
+        WHERE approval_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS product_releases (
+        product_id TEXT PRIMARY KEY,
+        active_version TEXT NOT NULL,
+        policy_json TEXT NOT NULL DEFAULT '{}',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS processed_tickets (
+        ticket_key TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        ticket_id TEXT NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
     `);
   }
 
@@ -363,6 +421,185 @@ export class HarnessStore {
       now,
     );
     return Number(res.changes) > 0;
+  }
+
+  savePendingApproval(input: {
+    ticket_id: string;
+    approval_id?: string | null;
+    order_id: string;
+    line_id: string;
+    amount_cents: number;
+    decision: unknown;
+  }): void {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT INTO pending_approvals
+       (ticket_id, approval_id, order_id, line_id, amount_cents, decision_json, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+       ON CONFLICT(ticket_id) DO UPDATE SET
+         approval_id = COALESCE(excluded.approval_id, pending_approvals.approval_id),
+         decision_json = excluded.decision_json,
+         updated_at = excluded.updated_at`,
+    );
+    stmt.run(
+      input.ticket_id,
+      input.approval_id ?? null,
+      input.order_id,
+      input.line_id,
+      input.amount_cents,
+      JSON.stringify(input.decision),
+      now,
+      now,
+    );
+  }
+
+  getPendingApproval(ticketOrApprovalId: string): PendingApprovalRecord | undefined {
+    const stmt = this.db.prepare(
+      `SELECT ticket_id, approval_id, order_id, line_id, amount_cents, decision_json, status, created_at, updated_at
+       FROM pending_approvals
+       WHERE ticket_id = ? OR approval_id = ?
+       LIMIT 1`,
+    );
+    return stmt.get(ticketOrApprovalId, ticketOrApprovalId) as
+      | PendingApprovalRecord
+      | undefined;
+  }
+
+  resolvePendingApproval(ticketOrApprovalId: string, status: "approved" | "rejected"): boolean {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `UPDATE pending_approvals
+       SET status = ?, updated_at = ?
+       WHERE ticket_id = ? OR approval_id = ?`,
+    );
+    const res = stmt.run(status, now, ticketOrApprovalId, ticketOrApprovalId);
+    return Number(res.changes) > 0;
+  }
+
+  getProductRelease(productId: string): ProductReleaseRecord | undefined {
+    const stmt = this.db.prepare(
+      `SELECT product_id, active_version, policy_json, updated_at
+       FROM product_releases
+       WHERE product_id = ?`,
+    );
+    return stmt.get(productId) as ProductReleaseRecord | undefined;
+  }
+
+  setProductRelease(
+    productId: string,
+    activeVersion: string,
+    policyConfig: unknown,
+  ): void {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT INTO product_releases (product_id, active_version, policy_json, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(product_id) DO UPDATE SET
+         active_version = excluded.active_version,
+         policy_json = excluded.policy_json,
+         updated_at = excluded.updated_at`,
+    );
+    stmt.run(productId, activeVersion, JSON.stringify(policyConfig ?? {}), now);
+  }
+
+  getWorldConfigForRun(runId?: string, productId?: string): WorldConfig | undefined {
+    if (runId) {
+      const row = this.db
+        .prepare(
+          `SELECT world_json FROM orders
+           WHERE run_id = ? AND world_json != '{}'
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT 1`,
+        )
+        .get(runId) as { world_json: string } | undefined;
+      if (row) {
+        return JSON.parse(row.world_json) as WorldConfig;
+      }
+    }
+
+    if (productId) {
+      const row = this.db
+        .prepare(
+          `SELECT world_json FROM orders
+           WHERE product_id = ? AND world_json != '{}'
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT 1`,
+        )
+        .get(productId) as { world_json: string } | undefined;
+      if (row) {
+        return JSON.parse(row.world_json) as WorldConfig;
+      }
+    }
+
+    return undefined;
+  }
+
+  getRunOrderMetadata(
+    runId?: string,
+    productId?: string,
+  ): { order_id: string; product_id: string; client_name?: string; world: WorldConfig } | undefined {
+    const query = runId
+      ? this.db
+          .prepare(
+            `SELECT order_id, product_id, world_json FROM orders
+             WHERE run_id = ?
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get(runId)
+      : productId
+        ? this.db
+            .prepare(
+              `SELECT order_id, product_id, world_json FROM orders
+               WHERE product_id = ?
+               ORDER BY created_at DESC, rowid DESC
+               LIMIT 1`,
+            )
+            .get(productId)
+        : undefined;
+
+    const row = query as
+      | { order_id: string; product_id: string; world_json: string }
+      | undefined;
+    if (!row) {
+      return undefined;
+    }
+
+    const world = JSON.parse(row.world_json) as WorldConfig;
+    const clientName =
+      typeof world.client_name === "string" ? world.client_name : undefined;
+
+    return {
+      order_id: row.order_id,
+      product_id: row.product_id,
+      client_name: clientName,
+      world,
+    };
+  }
+
+  getProcessedTicket(ticketKey: string): unknown | undefined {
+    const stmt = this.db.prepare(
+      `SELECT response_json FROM processed_tickets WHERE ticket_key = ?`,
+    );
+    const row = stmt.get(ticketKey) as { response_json: string } | undefined;
+    if (!row) {
+      return undefined;
+    }
+    return JSON.parse(row.response_json) as unknown;
+  }
+
+  saveProcessedTicket(
+    ticketKey: string,
+    runId: string,
+    ticketId: string,
+    response: unknown,
+  ): void {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO processed_tickets (ticket_key, run_id, ticket_id, response_json, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    stmt.run(ticketKey, runId, ticketId, JSON.stringify(response), now);
   }
 
   close(): void {

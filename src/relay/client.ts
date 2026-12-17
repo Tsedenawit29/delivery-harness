@@ -11,6 +11,7 @@ export type RelayItemKind = "health" | "call" | "webhook" | "probe";
 export interface RelayInboxItem {
   message_id: string;
   kind: RelayItemKind | string;
+  run_id?: string;
   method?: string;
   tool?: string;
   name?: string;
@@ -183,6 +184,20 @@ function schemaExpectsString(prop: JsonSchema | undefined): boolean {
   return false;
 }
 
+function schemaAcceptsObject(prop: JsonSchema | undefined): boolean {
+  if (!prop) {
+    return false;
+  }
+  if (prop.type === "object" || Boolean(prop.properties)) {
+    return true;
+  }
+  if (Array.isArray(prop.type) && prop.type.includes("object")) {
+    return true;
+  }
+  const variants = [...(prop.anyOf ?? []), ...(prop.oneOf ?? [])];
+  return variants.some((v) => v.type === "object" || Boolean(v.properties));
+}
+
 /**
  * Builds arguments for `endpoint_reply` matching the `inputSchema` returned by `listTools()`.
  */
@@ -207,7 +222,10 @@ export function buildReplyArgs(
     return {
       message_id: params.messageId,
       ok: false,
-      error: params.error ?? "Unknown error",
+      error: {
+        code: "tool_error",
+        message: (params.error ?? "Unknown error").slice(0, 500),
+      },
     };
   }
 
@@ -249,18 +267,22 @@ export function buildReplyArgs(
         : val;
     }
   } else {
-    const errText = params.error ?? "Unknown error";
+    const errMessage = (params.error ?? "Unknown error").slice(0, 500);
+    const errObj = {
+      code: "tool_error",
+      message: errMessage,
+    };
     if (errorKey) {
-      args[errorKey] = schemaExpectsString(props[errorKey]) || props[errorKey]?.type !== "object"
-        ? errText
-        : { message: errText };
+      args[errorKey] =
+        schemaExpectsString(props[errorKey]) && !schemaAcceptsObject(props[errorKey])
+          ? errMessage
+          : errObj;
     }
     const required = schema?.required ?? [];
     if (outputKey && (required.includes(outputKey) || !errorKey)) {
-      const errPayload = { error: errText };
       args[outputKey] = schemaExpectsString(props[outputKey])
-        ? JSON.stringify(errPayload)
-        : errPayload;
+        ? JSON.stringify(errObj)
+        : errObj;
     }
   }
 
@@ -278,6 +300,7 @@ export class RelayClient {
   private transport: StreamableHTTPClientTransport | null = null;
   private abortController: AbortController | null = null;
   private replySchema: JsonSchema | undefined = undefined;
+  private readonly inFlightReplies = new Set<Promise<void>>();
 
   constructor(config: RelayClientConfig, handlers: ContractHandlers) {
     this.relayUrl = config.relayUrl;
@@ -370,33 +393,19 @@ export class RelayClient {
           parsed_item: item,
         });
 
-        const ackArgs = { message_id: item.message_id };
-        this.log("info", "relay.ack_request", {
-          tool: "endpoint_inbox_ack",
-          arguments: ackArgs,
-        });
-
-        const ackRes = await this.client!.callTool({
-          name: "endpoint_inbox_ack",
-          arguments: ackArgs,
-        });
-
-        this.log("info", "relay.ack_response", {
-          message_id: item.message_id,
-          isError: Boolean(ackRes.isError),
-          content: ackRes.content,
-          raw: ackRes,
-        });
-
-        if (ackRes.isError) {
-          this.log("error", "relay.ack_error", {
-            message_id: item.message_id,
-            isError: true,
-            content: ackRes.content,
+        // Dispatch ack + handle + reply concurrently on the dedicated reply session so
+        // endpoint_inbox_next resumes immediately and never stalls behind ack/reply I/O.
+        const task = this.handleAndReply(item)
+          .catch((err) => {
+            this.log("error", "relay.reply_unhandled", {
+              message_id: item.message_id,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          })
+          .finally(() => {
+            this.inFlightReplies.delete(task);
           });
-        }
-
-        await this.handleAndReply(item);
+        this.inFlightReplies.add(task);
       } catch (err) {
         if (signal.aborted) {
           break;
@@ -413,6 +422,9 @@ export class RelayClient {
       }
     }
 
+    if (this.inFlightReplies.size > 0) {
+      await Promise.allSettled([...this.inFlightReplies]);
+    }
     await this.disconnect();
   }
 
@@ -443,7 +455,10 @@ export class RelayClient {
           case "order_status":
             return this.handlers.orderStatus(args);
           case "deliver":
-            return this.handlers.deliver(args);
+            return await this.handlers.deliver(
+              args,
+              typeof item.run_id === "string" ? item.run_id : undefined,
+            );
           case "webhook":
             return this.handlers.webhook(args);
           default:
@@ -456,10 +471,51 @@ export class RelayClient {
     }
   }
 
+  private async ackMessage(messageId: string): Promise<void> {
+    if (!this.client) {
+      return;
+    }
+
+    const ackArgs = { message_id: messageId };
+    this.log("info", "relay.ack_request", {
+      tool: "endpoint_inbox_ack",
+      arguments: ackArgs,
+    });
+
+    try {
+      const ackRes = await this.client.callTool({
+        name: "endpoint_inbox_ack",
+        arguments: ackArgs,
+      });
+
+      this.log("info", "relay.ack_response", {
+        message_id: messageId,
+        isError: Boolean(ackRes.isError),
+        content: ackRes.content,
+        raw: ackRes,
+      });
+
+      if (ackRes.isError) {
+        this.log("error", "relay.ack_error", {
+          message_id: messageId,
+          isError: true,
+          content: ackRes.content,
+        });
+      }
+    } catch (err) {
+      this.log("warn", "relay.ack_failed", {
+        message_id: messageId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   private async handleAndReply(item: RelayInboxItem): Promise<void> {
     if (!this.client) {
       throw new Error("Relay client is not connected");
     }
+
+    const ackPromise = this.ackMessage(item.message_id);
 
     try {
       const result = await this.handleItem(item);
@@ -547,6 +603,8 @@ export class RelayClient {
           error: errorMessage,
         });
       }
+    } finally {
+      await ackPromise;
     }
   }
 }

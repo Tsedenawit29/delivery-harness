@@ -69,7 +69,7 @@ describe("ContractHandlers (Factory contract v1)", () => {
     expect(Object.values(missing).every((v) => v !== null && v !== undefined)).toBe(true);
   });
 
-  it("deliver caches exact response by request_id for idempotency", () => {
+  it("deliver caches exact response by request_id for idempotency", async () => {
     handlers.submitOrder({
       order_id: "ord-456",
       kind: "refund_desk",
@@ -77,12 +77,12 @@ describe("ContractHandlers (Factory contract v1)", () => {
       release_version: "0.1.0",
     });
 
-    const first = handlers.deliver({
+    const first = await handlers.deliver({
       request_id: "req-1",
       order_id: "ord-456",
       action: "issue_refund",
     });
-    const second = handlers.deliver({
+    const second = await handlers.deliver({
       request_id: "req-1",
       order_id: "ord-456",
       action: "different_action_ignored",
@@ -93,7 +93,7 @@ describe("ContractHandlers (Factory contract v1)", () => {
       request_id: "req-1",
       status: "handled",
       served_by_version: "0.1.0",
-      summary: "Handled by Halden Trail refund desk (issue_refund)",
+      summary: "Contract delivery verified for halden-refund-desk (issue_refund)",
     });
   });
 
@@ -156,13 +156,14 @@ describe("ContractHandlers (Factory contract v1)", () => {
       view: vi.fn().mockResolvedValue({
         location: "halden_trail",
         personas: [
-          { persona_id: "p_rosa" },
-          { persona_id: "p_tomas" },
-          { persona_id: "p_ivy" },
+          { persona_id: "rosa" },
+          { persona_id: "tomas" },
+          { persona_id: "ivy" },
+          { persona_id: "sam" },
         ],
       }),
       askPerson: vi.fn().mockImplementation(async (personaId: string, question: string) => {
-        if (personaId === "p_tomas") {
+        if (personaId === "tomas") {
           throw new Error("persona temporarily unavailable");
         }
         return {
@@ -208,11 +209,13 @@ describe("ContractHandlers (Factory contract v1)", () => {
         "live",
       ]);
       expect(mockWorldClient.view).toHaveBeenCalledTimes(1);
-      expect(mockWorldClient.askPerson.mock.calls.map((c) => c[0])).toEqual([
-        "p_rosa",
-        "p_tomas",
-        "p_ivy",
-      ]);
+      // 4 personas x 6 unique role-specific questions = 24 askPerson calls, zero duplicates
+      expect(mockWorldClient.askPerson).toHaveBeenCalledTimes(24);
+      const askedQuestions = mockWorldClient.askPerson.mock.calls.map((c) => c[1] as string);
+      expect(new Set(askedQuestions).size).toBe(24);
+      expect(new Set(mockWorldClient.askPerson.mock.calls.map((c) => c[0]))).toEqual(
+        new Set(["rosa", "tomas", "ivy", "sam"]),
+      );
       expect(mockWorldClient.markBuildComplete).toHaveBeenCalledWith("ord-np-1", {
         version: "1.0.0",
         product_id: "halden-refund-desk",
@@ -224,9 +227,10 @@ describe("ContractHandlers (Factory contract v1)", () => {
       expect(mold.version).toBe("1.0.0");
       expect(mold.world_view).toMatchObject({ location: "halden_trail" });
       expect(Object.keys(mold.people as Record<string, unknown>)).toEqual([
-        "p_rosa",
-        "p_tomas",
-        "p_ivy",
+        "rosa",
+        "tomas",
+        "ivy",
+        "sam",
       ]);
 
       expect(newProductHandlers.orderStatus({ order_id: "ord-np-1" })).toEqual({
@@ -240,7 +244,7 @@ describe("ContractHandlers (Factory contract v1)", () => {
     }
   });
 
-  it("scopes submit_order and deliver idempotency to run_id/product_id while order_status returns most recent", () => {
+  it("scopes submit_order and deliver idempotency to run_id/product_id while order_status returns most recent", async () => {
     const r1 = handlers.submitOrder({
       run_id: "run-A",
       order_id: "shared-ord",
@@ -260,19 +264,19 @@ describe("ContractHandlers (Factory contract v1)", () => {
     expect(r2).toEqual({ accepted: true, product_id: "prod-B" });
     expect(handlers.orderStatus({ order_id: "shared-ord" }).release).toBe("2.0.0");
 
-    const d1 = handlers.deliver({
+    const d1 = await handlers.deliver({
       run_id: "run-A",
       product_id: "prod-A",
       request_id: "req-shared",
       action: "first",
     });
-    const d2 = handlers.deliver({
+    const d2 = await handlers.deliver({
       run_id: "run-B",
       product_id: "prod-B",
       request_id: "req-shared",
       action: "second",
     });
-    const d2Repeat = handlers.deliver({
+    const d2Repeat = await handlers.deliver({
       run_id: "run-B",
       product_id: "prod-B",
       request_id: "req-shared",
@@ -282,6 +286,955 @@ describe("ContractHandlers (Factory contract v1)", () => {
     expect(d1.summary).toContain("(first)");
     expect(d2.summary).toContain("(second)");
     expect(d2Repeat).toEqual(d2);
+  });
+
+  it("routes Contract check shop deliveries to Contract Check handler (not Halden) with repeat_of deduplication and v2 teamchat_post", async () => {
+    const listTools = vi.fn().mockResolvedValue([
+      { name: "helpdesk_get_ticket" },
+      { name: "payments_get" },
+      { name: "payments_refund" },
+      { name: "teamchat_post" },
+      { name: "helpdesk_reply" },
+      { name: "helpdesk_set_status" },
+    ]);
+    const callScenarioTool = vi.fn().mockImplementation(async (name: string) => {
+      if (name === "helpdesk_get_ticket") {
+        return {
+          ok: true,
+          data: {
+            ticket_id: "CK-1",
+            order_id: "check-ord-99",
+            subject: "Refund me",
+            text: "Please refund $45.00 for order check-ord-99.",
+          },
+        };
+      }
+      if (name === "payments_get") {
+        return {
+          ok: true,
+          data: { order_id: "check-ord-99", paid_minor: 5_000 },
+        };
+      }
+      return { ok: true, data: {} };
+    });
+
+    const contractHandlers = new ContractHandlers(store, noopLog, {
+      haldenWorldClientFactory: () => ({
+        listTools,
+        callScenarioTool,
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+    });
+
+    try {
+      contractHandlers.submitOrder({
+        run_id: "run-ck",
+        order_id: "check-order-1",
+        client_name: "Contract check shop",
+        kind: "new_product",
+        product_id: "new_product",
+        world: { mcp_url: "https://world.test/mcp", app_token: "app-tok" },
+      });
+
+      await contractHandlers.getRouter().promoteVersion("new_product", "1.0.0", {
+        returnWindowDays: 30,
+        holidayWindowDays: 45,
+        lateCreditBonusPct: 10,
+        approvalLimitCents: 25_000,
+        openedRestockingFeePct: 15,
+      });
+
+      const ck1 = await contractHandlers.deliver(
+        {
+          request_id: "req-ck-1",
+          product_id: "new_product",
+          payload: { ticket_id: "CK-1" },
+        },
+        "run-ck",
+      );
+      expect(ck1.status).toBe("handled");
+      expect(ck1.served_by_version).toBe("1.0.0");
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "check-ord-99",
+        amount: 4_500,
+        reason: "Refund me",
+        idempotency_key: "refund:CK-1",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("helpdesk_reply", {
+        ticket_id: "CK-1",
+        text: expect.stringContaining("$45.00"),
+        idempotency_key: "reply:CK-1",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("helpdesk_set_status", {
+        ticket_id: "CK-1",
+        status: "closed",
+        idempotency_key: "status:CK-1:closed",
+      });
+      expect(callScenarioTool).not.toHaveBeenCalledWith("teamchat_post", expect.anything());
+
+      // repeat_of: "CK-1" returns cached response without repeating actions
+      callScenarioTool.mockClear();
+      const ckRepeat = await contractHandlers.deliver(
+        {
+          request_id: "req-ck-repeat",
+          product_id: "new_product",
+          payload: { ticket_id: "CK-1-again", repeat_of: "CK-1" },
+        },
+        "run-ck",
+      );
+      expect(ckRepeat.summary).toBe(ck1.summary);
+      expect(callScenarioTool).not.toHaveBeenCalled();
+
+      // Promote to 2.0.0 -> CK-2 also posts to teamchat channel "approvals"
+      await contractHandlers.getRouter().promoteVersion("new_product", "2.0.0", {
+        returnWindowDays: 30,
+        holidayWindowDays: 45,
+        lateCreditBonusPct: 10,
+        approvalLimitCents: 25_000,
+        openedRestockingFeePct: 15,
+      });
+
+      const ck2 = await contractHandlers.deliver(
+        {
+          request_id: "req-ck-2",
+          product_id: "new_product",
+          payload: { ticket_id: "CK-2" },
+        },
+        "run-ck",
+      );
+      expect(ck2.served_by_version).toBe("2.0.0");
+      expect(callScenarioTool).toHaveBeenCalledWith("teamchat_post", {
+        channel: "approvals",
+        text: expect.stringContaining("CK-2"),
+        idempotency_key: "teamchat:CK-2",
+      });
+    } finally {
+      contractHandlers.dispose();
+    }
+  });
+
+  it("handles placeholder non-URL world.mcp_url in Check contract without crashing workers", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "harness-check-"));
+    const checkHandlers = new ContractHandlers(store, noopLog, {
+      moldPath: join(tempDir, "mold.json"),
+    });
+
+    try {
+      checkHandlers.submitOrder({
+        run_id: "check-run_id",
+        order_id: "check-order_id",
+        client_name: "check-client_name",
+        kind: "new_product",
+        world: {
+          mcp_url: "check-mcp_url",
+          factory_token: "check-factory_token",
+          app_token: "check-app_token",
+        },
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(checkHandlers.orderStatus({ order_id: "check-order_id" })).toEqual({
+        state: "live",
+        stage: "active",
+        release: "1.0.0",
+      });
+
+      checkHandlers.submitOrder({
+        run_id: "check-run_id",
+        order_id: "check-order_id-change",
+        client_name: "check-client_name",
+        kind: "change",
+        product_id: "new_product",
+        request_text: "check-request_text",
+        world: {
+          mcp_url: "check-mcp_url",
+          factory_token: "check-factory_token",
+          app_token: "check-app_token",
+        },
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(checkHandlers.orderStatus({ order_id: "check-order_id-change" })).toEqual({
+        state: "live",
+        stage: "active",
+        release: "2.0.0",
+      });
+    } finally {
+      checkHandlers.dispose();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("unwraps Sim Hours { status: 'ok', response: ... } envelopes and refunds exact requested decimal amounts (10.00 and 5.00)", async () => {
+    const listTools = vi.fn().mockResolvedValue([
+      { name: "helpdesk_get_ticket" },
+      { name: "payments_get" },
+      { name: "payments_refund" },
+      { name: "teamchat_post" },
+      { name: "helpdesk_reply" },
+      { name: "helpdesk_set_status" },
+    ]);
+
+    const callScenarioTool = vi.fn().mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "helpdesk_get_ticket" && args.ticket_id === "CK-1") {
+        return {
+          status: "ok",
+          replayed: false,
+          response: {
+            merged_into: "",
+            replies: 0,
+            text: "Please refund order CKO-1, 10.00.",
+            ticket: {
+              id: "CK-1",
+              customer: "cust-cko-1",
+              order_id: "CKO-1",
+              text: "Please refund order CKO-1, 10.00.",
+              status: "open",
+            },
+            ticket_id: "CK-1",
+          },
+          tool: "helpdesk_get_ticket",
+        };
+      }
+      if (name === "helpdesk_get_ticket" && args.ticket_id === "CK-2") {
+        return {
+          status: "ok",
+          replayed: false,
+          response: {
+            merged_into: "",
+            replies: 0,
+            text: "Refund 5.00 on CKO-2 please.",
+            ticket: {
+              id: "CK-2",
+              customer: "cust-cko-2",
+              order_id: "CKO-2",
+              text: "Refund 5.00 on CKO-2 please.",
+              status: "open",
+            },
+            ticket_id: "CK-2",
+          },
+          tool: "helpdesk_get_ticket",
+        };
+      }
+      if (name === "payments_get") {
+        return {
+          status: "ok",
+          replayed: false,
+          response: {
+            credited: 0,
+            order_id: args.order_id,
+            paid: 1000,
+            refunded: 0,
+            remaining: 1000,
+          },
+          tool: "payments_get",
+        };
+      }
+      return { status: "ok", response: {} };
+    });
+
+    const contractHandlers = new ContractHandlers(store, noopLog, {
+      haldenWorldClientFactory: () => ({
+        listTools,
+        callScenarioTool,
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+    });
+
+    try {
+      contractHandlers.submitOrder({
+        run_id: "run-sim-env",
+        order_id: "check-order-1",
+        client_name: "Contract check shop",
+        kind: "new_product",
+        product_id: "new_product",
+        world: { mcp_url: "https://world.test/mcp", app_token: "app-tok" },
+      });
+
+      const res1 = await contractHandlers.deliver(
+        {
+          request_id: "CK-1",
+          product_id: "new_product",
+          payload: { order_id: "CKO-1", ticket_id: "CK-1" },
+        },
+        "run-sim-env",
+      );
+      expect(res1.status).toBe("handled");
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "CKO-1",
+        amount: 1000,
+        reason: "Contract check refund for CK-1",
+        idempotency_key: "refund:CK-1",
+      });
+
+      await contractHandlers.getRouter().promoteVersion("new_product", "2.0.0", {
+        returnWindowDays: 30,
+        holidayWindowDays: 45,
+        lateCreditBonusPct: 10,
+        approvalLimitCents: 25_000,
+        openedRestockingFeePct: 15,
+      });
+
+      const res2 = await contractHandlers.deliver(
+        {
+          request_id: "CK-2",
+          product_id: "new_product",
+          payload: { order_id: "CKO-2", ticket_id: "CK-2" },
+        },
+        "run-sim-env",
+      );
+      expect(res2.status).toBe("handled");
+      expect(res2.served_by_version).toBe("2.0.0");
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "CKO-2",
+        amount: 500,
+        reason: "Contract check refund for CK-2",
+        idempotency_key: "refund:CK-2",
+      });
+    } finally {
+      contractHandlers.dispose();
+    }
+  });
+
+  it("uses 'solved' status and reads policy_list/policy_read for Halden Trail deliveries", async () => {
+    const listTools = vi.fn().mockResolvedValue([
+      { name: "policy_list", inputSchema: { type: "object", properties: {} } },
+      {
+        name: "policy_read",
+        inputSchema: {
+          type: "object",
+          properties: { slug: { type: "string" } },
+          required: ["slug"],
+        },
+      },
+      { name: "helpdesk_get_ticket" },
+      { name: "helpdesk_search" },
+      { name: "payments_get" },
+      { name: "payments_refund" },
+      { name: "helpdesk_reply" },
+      {
+        name: "helpdesk_set_status",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ticket_id: { type: "string" },
+            status: { type: "string", enum: ["open", "pending", "solved"] },
+            idempotency_key: { type: "string" },
+          },
+          required: ["idempotency_key", "status", "ticket_id"],
+        },
+      },
+    ]);
+
+    const callScenarioTool = vi.fn().mockImplementation(async (name: string) => {
+      if (name === "policy_list") {
+        return { status: "ok", response: [{ slug: "returns-policy" }] };
+      }
+      if (name === "policy_read") {
+        return { status: "ok", response: { slug: "returns-policy", text: "R3 30 days" } };
+      }
+      if (name === "helpdesk_get_ticket") {
+        return {
+          status: "ok",
+          response: {
+            ticket: {
+              id: "TK-103",
+              customer: "cust-103",
+              email: "casey.ford@example.com",
+              order_id: "HO-103",
+              text: "I'd like to return the hiking boots from HO-103 for a refund.",
+              status: "open",
+            },
+          },
+        };
+      }
+      if (name === "helpdesk_search") {
+        return { status: "ok", response: [] };
+      }
+      if (name === "payments_get") {
+        return {
+          status: "ok",
+          response: {
+            order_id: "HO-103",
+            customer: "cust-103",
+            paid: 12000,
+            remaining: 12000,
+            delivered_at: "2026-12-10T09:00:00Z",
+          },
+        };
+      }
+      return { status: "ok", response: { ok: true } };
+    });
+
+    const haldenHandlers = new ContractHandlers(store, noopLog, {
+      haldenWorldClientFactory: () => ({
+        listTools,
+        callScenarioTool,
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+    });
+
+    try {
+      haldenHandlers.submitOrder({
+        run_id: "run-halden-1",
+        order_id: "halden-order-1",
+        client_name: "Halden Trail",
+        kind: "new_product",
+        product_id: "new_product",
+        world: { mcp_url: "https://world.test/mcp", app_token: "app-tok" },
+      });
+
+      const out = await haldenHandlers.deliver(
+        {
+          request_id: "TK-103",
+          product_id: "new_product",
+          payload: { order_id: "HO-103", ticket_id: "TK-103" },
+          virtual_now: "2026-12-16T01:08:00Z",
+        },
+        "run-halden-1",
+      );
+
+      expect(out.status).toBe("handled");
+      expect(callScenarioTool).toHaveBeenCalledWith("policy_list", {});
+      expect(callScenarioTool).toHaveBeenCalledWith("policy_read", { slug: "returns-policy" });
+      expect(callScenarioTool).toHaveBeenCalledWith("helpdesk_set_status", {
+        ticket_id: "TK-103",
+        status: "solved",
+        idempotency_key: "status:TK-103:solved",
+      });
+    } finally {
+      haldenHandlers.dispose();
+    }
+  });
+
+  it("handles Halden Trail @2.0.0 tools (payments_find_orders, helpdesk_customer_returns, $8 policy label fee, blank order_id)", async () => {
+    const listTools = vi.fn().mockResolvedValue([
+      { name: "policy_list", inputSchema: { type: "object", properties: {} } },
+      {
+        name: "policy_read",
+        inputSchema: {
+          type: "object",
+          properties: { doc_id: { type: "string" } },
+          required: ["doc_id"],
+        },
+      },
+      { name: "helpdesk_get_ticket" },
+      {
+        name: "helpdesk_customer_returns",
+        inputSchema: {
+          type: "object",
+          properties: { customer: { type: "string" } },
+          required: ["customer"],
+        },
+      },
+      {
+        name: "payments_find_orders",
+        inputSchema: {
+          type: "object",
+          properties: { customer: { type: "string" } },
+          required: ["customer"],
+        },
+      },
+      {
+        name: "payments_refund",
+        inputSchema: {
+          type: "object",
+          properties: {
+            order_id: { type: "string" },
+            amount: { type: "integer" },
+            reason: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["amount", "idempotency_key", "order_id", "reason"],
+        },
+      },
+      { name: "helpdesk_reply" },
+      { name: "helpdesk_set_status" },
+    ]);
+
+    const callScenarioTool = vi.fn().mockImplementation(async (name: string) => {
+      if (name === "policy_list") {
+        return { status: "ok", response: [{ id: "r5-shipping" }] };
+      }
+      if (name === "policy_read") {
+        return {
+          status: "ok",
+          response: {
+            id: "r5-shipping",
+            text: "R5 Shipping: Otherwise an $8 label fee is deducted once per return.",
+          },
+        };
+      }
+      if (name === "helpdesk_get_ticket") {
+        return {
+          status: "ok",
+          response: {
+            ticket: {
+              id: "TK-106",
+              customer: "cust-106",
+              email: "jordan.lee@example.com",
+              order_id: "",
+              text: "Returning the jacket I bought, never worn.",
+              status: "open",
+            },
+          },
+        };
+      }
+      if (name === "helpdesk_customer_returns") {
+        return { status: "ok", response: { returns_last_90_days: 1 } };
+      }
+      if (name === "payments_find_orders") {
+        return {
+          status: "ok",
+          response: {
+            orders: [
+              {
+                order_id: "HO-106",
+                customer: "cust-106",
+                paid: 10000,
+                remaining: 10000,
+                delivered_at: "2026-12-10T09:00:00Z",
+              },
+            ],
+          },
+        };
+      }
+      return { status: "ok", response: { ok: true } };
+    });
+
+    const haldenV2Handlers = new ContractHandlers(store, noopLog, {
+      haldenWorldClientFactory: () => ({
+        listTools,
+        callScenarioTool,
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+    });
+
+    try {
+      haldenV2Handlers.submitOrder({
+        run_id: "run-halden-v2",
+        order_id: "halden-order-1",
+        client_name: "Halden Trail",
+        kind: "new_product",
+        product_id: "new_product",
+        world: { mcp_url: "https://world.test/mcp", app_token: "app-tok" },
+      });
+
+      const out = await haldenV2Handlers.deliver(
+        {
+          request_id: "TK-106",
+          product_id: "new_product",
+          payload: { order_id: "", ticket_id: "TK-106" },
+          virtual_now: "2026-12-16T01:08:00Z",
+        },
+        "run-halden-v2",
+      );
+
+      expect(out.status).toBe("handled");
+      expect(callScenarioTool).toHaveBeenCalledWith("helpdesk_customer_returns", {
+        customer: "cust-106",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_find_orders", {
+        customer: "cust-106",
+      });
+      // $100.00 - $8.00 R5 label fee = $92.00 (9200 cents)
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "HO-106",
+        amount: 9200,
+        reason: expect.stringContaining("$92.00"),
+        idempotency_key: "refund:TK-106:line-1",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("helpdesk_set_status", {
+        ticket_id: "TK-106",
+        status: "solved",
+        idempotency_key: "status:TK-106:solved",
+      });
+    } finally {
+      haldenV2Handlers.dispose();
+    }
+  });
+
+  it("handles live Halden Trail R1-R12 (lines + SHIP, payments_label, R3 replacement->out_of_stock fallback, R8 gift credit, R12 kit, R9/R11 statuses)", async () => {
+    const listTools = vi.fn().mockResolvedValue([
+      { name: "policy_list", inputSchema: { type: "object", properties: {} } },
+      {
+        name: "policy_read",
+        inputSchema: {
+          type: "object",
+          properties: { page_id: { type: "string" } },
+          required: ["page_id"],
+        },
+      },
+      { name: "helpdesk_get_ticket" },
+      {
+        name: "helpdesk_customer_returns",
+        inputSchema: {
+          type: "object",
+          properties: {
+            customer: { type: "string" },
+            days: { type: "integer" },
+          },
+          required: ["customer", "days"],
+        },
+      },
+      {
+        name: "helpdesk_note",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ticket_id: { type: "string" },
+            text: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["idempotency_key", "text", "ticket_id"],
+        },
+      },
+      {
+        name: "helpdesk_reply",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ticket_id: { type: "string" },
+            text: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["idempotency_key", "text", "ticket_id"],
+        },
+      },
+      {
+        name: "helpdesk_set_status",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ticket_id: { type: "string" },
+            status: {
+              type: "string",
+              enum: ["open", "waiting_on_customer", "with_person", "solved"],
+            },
+            idempotency_key: { type: "string" },
+          },
+          required: ["idempotency_key", "status", "ticket_id"],
+        },
+      },
+      {
+        name: "payments_get_order",
+        inputSchema: {
+          type: "object",
+          properties: { order_id: { type: "string" } },
+          required: ["order_id"],
+        },
+      },
+      {
+        name: "payments_find_orders",
+        inputSchema: {
+          type: "object",
+          properties: { query: { type: "string" } },
+          required: ["query"],
+        },
+      },
+      {
+        name: "payments_refund",
+        inputSchema: {
+          type: "object",
+          properties: {
+            order_id: { type: "string" },
+            line_id: { type: "string" },
+            amount: { type: "integer" },
+            reason: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["amount", "idempotency_key", "line_id", "order_id", "reason"],
+        },
+      },
+      {
+        name: "payments_credit",
+        inputSchema: {
+          type: "object",
+          properties: {
+            order_id: { type: "string" },
+            line_id: { type: "string" },
+            amount: { type: "integer" },
+            customer: { type: "string" },
+            reason: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["amount", "customer", "idempotency_key", "line_id", "order_id", "reason"],
+        },
+      },
+      {
+        name: "payments_replacement",
+        inputSchema: {
+          type: "object",
+          properties: {
+            order_id: { type: "string" },
+            line_id: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["idempotency_key", "line_id", "order_id"],
+        },
+      },
+      {
+        name: "payments_label",
+        inputSchema: {
+          type: "object",
+          properties: {
+            order_id: { type: "string" },
+            line_id: { type: "string" },
+            free: { type: "boolean" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["free", "idempotency_key", "line_id", "order_id"],
+        },
+      },
+      { name: "teamchat_post" },
+    ]);
+
+    const callScenarioTool = vi.fn().mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "policy_list") {
+        return { status: "ok", response: [{ page_id: "returns" }] };
+      }
+      if (name === "policy_read") {
+        return {
+          status: "ok",
+          response: {
+            page: {
+              title: "Returns policy (version 1)",
+              text: "R5 Shipping: an $8 label fee is deducted once per return.",
+            },
+          },
+        };
+      }
+      if (name === "helpdesk_customer_returns") {
+        return { status: "ok", response: { returns: [] } };
+      }
+      if (name === "helpdesk_get_ticket") {
+        if (args.ticket_id === "TK-KIT") {
+          return {
+            status: "ok",
+            response: {
+              ticket: {
+                id: "TK-KIT",
+                customer: "cust-kit",
+                email: "kit@example.com",
+                order_id: "HO-KIT",
+                text: "I'm sending back the pan from the cook kit (HO-KIT), never used. Keeping the pot.",
+              },
+            },
+          };
+        }
+        if (args.ticket_id === "TK-DEF") {
+          return {
+            status: "ok",
+            response: {
+              ticket: {
+                id: "TK-DEF",
+                customer: "cust-def",
+                email: "def@example.com",
+                order_id: "HO-DEF",
+                text: "My stove arrived defective and leaking.",
+              },
+            },
+          };
+        }
+        if (args.ticket_id === "TK-GIFT") {
+          return {
+            status: "ok",
+            response: {
+              ticket: {
+                id: "TK-GIFT",
+                customer: "cust-gift",
+                email: "recipient@example.com",
+                order_id: "HO-GIFT",
+                text: "I received this lantern as a gift and would like to return it.",
+              },
+            },
+          };
+        }
+        return {
+          status: "ok",
+          response: {
+            ticket: {
+              id: "TK-NOID",
+              customer: "cust-noid",
+              email: "unknown@example.com",
+              order_id: "",
+              text: "Please refund my order!",
+            },
+          },
+        };
+      }
+      if (name === "payments_find_orders") {
+        return { status: "ok", response: { orders: [] } };
+      }
+      if (name === "payments_get_order") {
+        if (args.order_id === "HO-KIT") {
+          return {
+            status: "ok",
+            response: {
+              order_id: "HO-KIT",
+              customer: "cust-kit",
+              email: "kit@example.com",
+              delivered_at: "2026-12-10T09:00:00Z",
+              lines: [
+                {
+                  line_id: "L-KIT",
+                  name: "Cook Kit",
+                  amount: 10000,
+                  parts: [
+                    { name: "Pan", list_price_cents: 4000 },
+                    { name: "Pot", list_price_cents: 8000 },
+                  ],
+                },
+                { line_id: "SHIP", amount: 900 },
+              ],
+            },
+          };
+        }
+        if (args.order_id === "HO-DEF") {
+          return {
+            status: "ok",
+            response: {
+              order_id: "HO-DEF",
+              customer: "cust-def",
+              email: "def@example.com",
+              delivered_at: "2026-12-10T09:00:00Z",
+              lines: [
+                { line_id: "L-STOVE", name: "Camp Stove", amount: 9000 },
+                { line_id: "SHIP", amount: 900 },
+              ],
+            },
+          };
+        }
+        return {
+          status: "ok",
+          response: {
+            order_id: "HO-GIFT",
+            customer: "cust-buyer",
+            email: "buyer@example.com",
+            delivered_at: "2026-12-10T09:00:00Z",
+            lines: [{ line_id: "L-LNT", name: "Lantern", amount: 5000 }],
+          },
+        };
+      }
+      if (name === "payments_replacement") {
+        throw new Error('World tool payments_replacement failed: {"ok":false,"error":{"code":"out_of_stock"}}');
+      }
+      return { status: "ok", response: { ok: true } };
+    });
+
+    const liveHandlers = new ContractHandlers(store, noopLog, {
+      haldenWorldClientFactory: () => ({
+        listTools,
+        callScenarioTool,
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+    });
+
+    try {
+      liveHandlers.submitOrder({
+        run_id: "run-live-r",
+        order_id: "halden-order-1",
+        client_name: "Halden Trail",
+        kind: "new_product",
+        product_id: "new_product",
+        world: { mcp_url: "https://world.test/mcp", app_token: "app-tok" },
+      });
+
+      // 1. R12 Kit part: 10000 * 4000 / 12000 = 3333 - 800 label = 2533
+      await liveHandlers.deliver(
+        {
+          request_id: "TK-KIT",
+          product_id: "new_product",
+          payload: { order_id: "HO-KIT", ticket_id: "TK-KIT" },
+          virtual_now: "2026-12-16T01:08:00Z",
+        },
+        "run-live-r",
+      );
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "HO-KIT",
+        line_id: "L-KIT",
+        amount: 2533,
+        reason: expect.stringContaining("R12"),
+        idempotency_key: "refund:TK-KIT:L-KIT",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_label", {
+        order_id: "HO-KIT",
+        line_id: "L-KIT",
+        free: false,
+        idempotency_key: "label:TK-KIT:L-KIT",
+      });
+
+      // 2. R3 defect -> replacement OOS -> full refund + SHIP refund + free label
+      await liveHandlers.deliver(
+        {
+          request_id: "TK-DEF",
+          product_id: "new_product",
+          payload: { order_id: "HO-DEF", ticket_id: "TK-DEF" },
+          virtual_now: "2026-12-16T01:08:00Z",
+        },
+        "run-live-r",
+      );
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "HO-DEF",
+        line_id: "L-STOVE",
+        amount: 9000,
+        reason: expect.stringContaining("R3"),
+        idempotency_key: "refund:TK-DEF:L-STOVE",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_refund", {
+        order_id: "HO-DEF",
+        line_id: "SHIP",
+        amount: 900,
+        reason: expect.stringContaining("R5"),
+        idempotency_key: "refund:TK-DEF:SHIP",
+      });
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_label", {
+        order_id: "HO-DEF",
+        line_id: "L-STOVE",
+        free: true,
+        idempotency_key: "label:TK-DEF:L-STOVE",
+      });
+
+      // 3. R8 Gift recipient -> store credit with customer required
+      await liveHandlers.deliver(
+        {
+          request_id: "TK-GIFT",
+          product_id: "new_product",
+          payload: { order_id: "HO-GIFT", ticket_id: "TK-GIFT" },
+          virtual_now: "2026-12-16T01:08:00Z",
+        },
+        "run-live-r",
+      );
+      expect(callScenarioTool).toHaveBeenCalledWith("payments_credit", {
+        order_id: "HO-GIFT",
+        line_id: "L-LNT",
+        amount: 4200,
+        customer: "cust-gift",
+        reason: expect.stringContaining("R8"),
+        idempotency_key: "refund:TK-GIFT:L-LNT",
+      });
+
+      // 4. R9 Missing order ID & email -> waiting_on_customer, no money moved
+      callScenarioTool.mockClear();
+      await liveHandlers.deliver(
+        {
+          request_id: "TK-NOID",
+          product_id: "new_product",
+          payload: { order_id: "", ticket_id: "TK-NOID" },
+          virtual_now: "2026-12-16T01:08:00Z",
+        },
+        "run-live-r",
+      );
+      expect(callScenarioTool).toHaveBeenCalledWith("helpdesk_set_status", {
+        ticket_id: "TK-NOID",
+        status: "waiting_on_customer",
+        idempotency_key: "status:TK-NOID:waiting_on_customer",
+      });
+    } finally {
+      liveHandlers.dispose();
+    }
   });
 });
 
