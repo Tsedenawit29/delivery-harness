@@ -222,6 +222,7 @@ export function formatLedgerReport(
     runId ? { run_id: runId } : undefined,
   );
   const guardrails = store.listRunGuardrails();
+  const deployments = store.listDeployments();
 
   const lines: string[] = [];
   lines.push("=== Verified Delivery Harness Ledger Report ===");
@@ -285,5 +286,20 @@ export function formatLedgerReport(
     );
   }
 
+  lines.push("");
+  lines.push(`Deployments (${deployments.length}):`);
+  if (deployments.length === 0) {
+    lines.push("  (none)");
+  } else {
+    for (const d of deployments) {
+      const repoPart = d.repo_url ? ` repo=${d.repo_url}` : "";
+      const shaPart = d.commit_sha ? ` sha=${d.commit_sha.slice(0, 10)}` : "";
+      lines.push(
+        `  ${d.product_id}@${d.version} [${d.status}] ${d.health_url}${repoPart}${shaPart} digest=${d.image_digest.slice(0, 19)}`,
+      );
+    }
+  }
+
   return lines.join("\n");
 }
+

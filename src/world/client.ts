@@ -28,6 +28,11 @@ export interface AskPersonResult {
 export interface ReleaseInfo {
   version: string;
   product_id?: string;
+  repo_url?: string;
+  commit_sha?: string;
+  image_digest?: string;
+  webhook_url?: string;
+  endpoints?: Record<string, string>;
   notes?: string;
 }
 
@@ -445,10 +450,49 @@ export class WorldClient {
       version: release.version,
     };
     if (typeof release.product_id === "string" && release.product_id.length > 0) {
-      cleanRelease.product_id = release.product_id;
+      cleanRelease.product_id = release.product_id.slice(0, 100);
+    }
+    if (
+      typeof release.repo_url === "string" &&
+      /^https:\/\/[^\s]{1,492}$/.test(release.repo_url)
+    ) {
+      cleanRelease.repo_url = release.repo_url;
+    }
+    if (
+      typeof release.commit_sha === "string" &&
+      /^[0-9a-f]{7,64}$/.test(release.commit_sha)
+    ) {
+      cleanRelease.commit_sha = release.commit_sha;
+    }
+    if (
+      typeof release.image_digest === "string" &&
+      /^sha256:[0-9a-f]{64}$/.test(release.image_digest)
+    ) {
+      cleanRelease.image_digest = release.image_digest;
+    }
+    if (
+      typeof release.webhook_url === "string" &&
+      /^https:\/\/[^\s]{1,492}$/.test(release.webhook_url)
+    ) {
+      cleanRelease.webhook_url = release.webhook_url;
+    }
+    if (release.endpoints && typeof release.endpoints === "object") {
+      const validEndpoints: Record<string, string> = {};
+      for (const [k, v] of Object.entries(release.endpoints)) {
+        if (
+          /^[a-z][a-z0-9_]{0,40}$/.test(k) &&
+          typeof v === "string" &&
+          /^https:\/\/[^\s]{1,492}$/.test(v)
+        ) {
+          validEndpoints[k] = v;
+        }
+      }
+      if (Object.keys(validEndpoints).length > 0) {
+        cleanRelease.endpoints = validEndpoints;
+      }
     }
     if (typeof release.notes === "string" && release.notes.length > 0) {
-      cleanRelease.notes = release.notes;
+      cleanRelease.notes = release.notes.slice(0, 1800);
     }
 
     return this.callScenarioTool<T>("mark_build_complete", {

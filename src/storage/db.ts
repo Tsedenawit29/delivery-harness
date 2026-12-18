@@ -174,6 +174,35 @@ export interface MoldRecord {
   updated_at: string;
 }
 
+export type DeploymentStatus = "staging" | "live" | "draining" | "stopped" | "failed";
+
+export interface DeploymentRecord {
+  deployment_key: string;
+  product_id: string;
+  version: string;
+  port: number;
+  health_url: string;
+  public_health_url: string | null;
+  repo_url: string | null;
+  commit_sha: string | null;
+  image_digest: string;
+  status: DeploymentStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertDeploymentInput {
+  product_id: string;
+  version: string;
+  port: number;
+  health_url: string;
+  public_health_url?: string | null;
+  repo_url?: string | null;
+  commit_sha?: string | null;
+  image_digest: string;
+  status: DeploymentStatus;
+}
+
 export class HarnessStore {
   private readonly db: DatabaseSync;
 
@@ -398,6 +427,24 @@ export class HarnessStore {
 
       CREATE INDEX IF NOT EXISTS idx_molds_product_version
         ON molds(product_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS deployments (
+        deployment_key TEXT PRIMARY KEY,
+        product_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        health_url TEXT NOT NULL,
+        public_health_url TEXT,
+        repo_url TEXT,
+        commit_sha TEXT,
+        image_digest TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_deployments_product
+        ON deployments(product_id, updated_at DESC);
     `);
   }
 
@@ -1088,6 +1135,67 @@ export class HarnessStore {
     return this.db
       .prepare(`SELECT * FROM molds ORDER BY updated_at DESC`)
       .all() as unknown as MoldRecord[];
+  }
+
+  upsertDeployment(input: UpsertDeploymentInput): DeploymentRecord {
+    const now = new Date().toISOString();
+    const key = `${input.product_id}:${input.version}`;
+    this.db
+      .prepare(
+        `INSERT INTO deployments
+         (deployment_key, product_id, version, port, health_url, public_health_url, repo_url, commit_sha, image_digest, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(deployment_key) DO UPDATE SET
+           port = excluded.port,
+           health_url = excluded.health_url,
+           public_health_url = excluded.public_health_url,
+           repo_url = excluded.repo_url,
+           commit_sha = excluded.commit_sha,
+           image_digest = excluded.image_digest,
+           status = excluded.status,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        key,
+        input.product_id,
+        input.version,
+        input.port,
+        input.health_url,
+        input.public_health_url ?? null,
+        input.repo_url ?? null,
+        input.commit_sha ?? null,
+        input.image_digest,
+        input.status,
+        now,
+        now,
+      );
+    return this.db
+      .prepare(`SELECT * FROM deployments WHERE deployment_key = ?`)
+      .get(key) as unknown as DeploymentRecord;
+  }
+
+  updateDeploymentStatus(
+    productId: string,
+    version: string,
+    status: DeploymentStatus,
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE deployments SET status = ?, updated_at = ? WHERE deployment_key = ?`,
+      )
+      .run(status, now, `${productId}:${version}`);
+  }
+
+  listDeployments(productId?: string): DeploymentRecord[] {
+    if (productId) {
+      return this.db
+        .prepare(`SELECT * FROM deployments WHERE product_id = ? ORDER BY updated_at DESC`)
+        .all(productId) as unknown as DeploymentRecord[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM deployments ORDER BY updated_at DESC`)
+      .all() as unknown as DeploymentRecord[];
   }
 
   close(): void {

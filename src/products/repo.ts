@@ -6,12 +6,20 @@ import type {
   IssueRecord,
   IssueSource,
 } from "../storage/db.js";
+import {
+  GitHubProductPublisher,
+  loadGitHubConfigFromEnv,
+} from "./github.js";
 
 export interface ProductCommitResult {
   repoPath: string;
   commitSha: string;
   issueId: number;
   commitMessage: string;
+  repoUrl?: string;
+  githubIssueNumber?: number;
+  githubIssueUrl?: string;
+  pushedToGitHub?: boolean;
 }
 
 export function sanitizeProductId(productId: string): string {
@@ -29,12 +37,24 @@ export function sanitizeProductId(productId: string): string {
  */
 export class ProductHomeManager {
   private readonly baseDir: string;
+  private readonly github?: GitHubProductPublisher;
 
   constructor(
     private readonly store: HarnessStore,
     baseDir: string = resolve(process.cwd(), "products"),
+    github?: GitHubProductPublisher,
   ) {
     this.baseDir = baseDir;
+    if (github) {
+      this.github = github;
+    } else {
+      const ghConfig = loadGitHubConfigFromEnv();
+      this.github = ghConfig ? new GitHubProductPublisher(ghConfig) : undefined;
+    }
+  }
+
+  hasGitHubPublisher(): boolean {
+    return Boolean(this.github);
   }
 
   getRepoPath(productId: string): string {
@@ -221,6 +241,94 @@ export class ProductHomeManager {
     };
   }
 
+  /**
+   * Commits version artifacts locally AND, when GitHub publishing is configured
+   * (`GITHUB_TOKEN` + `GITHUB_OWNER`), creates/reuses the remote GitHub repo,
+   * opens a GitHub Issue, pushes `main`, and closes the issue referencing `commitSha`.
+   * Gracefully degrades to the local Git repo if GitHub is unavailable.
+   */
+  async commitAndPublishVersion(params: {
+    productId: string;
+    clientName?: string;
+    runId: string;
+    orderId: string;
+    version: string;
+    kind: "new_product" | "change" | "fix";
+    summary: string;
+    mold: unknown;
+    specMarkdown: string;
+    extraFiles?: Record<string, string>;
+    issueId?: number;
+    closeIssue?: boolean;
+    onWarning?: (msg: string) => void;
+  }): Promise<ProductCommitResult> {
+    if (!this.github) {
+      return this.commitVersionArtifacts(params);
+    }
+
+    let repoUrl: string | undefined;
+    let cloneUrl: string | undefined;
+    let ghIssueNumber: number | undefined;
+    let ghIssueUrl: string | undefined;
+
+    try {
+      const remote = await this.github.ensureRemoteRepo(
+        params.productId,
+        `Product home for ${params.clientName ?? params.productId} (managed by Verified Delivery Harness)`,
+      );
+      repoUrl = remote.htmlUrl;
+      cloneUrl = remote.cloneUrl;
+
+      const ghIssue = await this.github.createIssue(
+        params.productId,
+        `${params.kind} v${params.version} (${params.orderId})`,
+        `Order: \`${params.orderId}\`\nRun: \`${params.runId}\`\nVersion: \`${params.version}\`\n\n${params.summary}`,
+      );
+      ghIssueNumber = ghIssue.number;
+      ghIssueUrl = ghIssue.htmlUrl;
+    } catch (err) {
+      params.onWarning?.(
+        `GitHub repo/issue preparation skipped: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const summaryWithGhIssue = ghIssueNumber
+      ? `${params.summary} (GH #${ghIssueNumber})`
+      : params.summary;
+
+    const local = this.commitVersionArtifacts({
+      ...params,
+      summary: summaryWithGhIssue,
+    });
+
+    let pushedToGitHub = false;
+    if (cloneUrl) {
+      try {
+        this.github.pushBranch(local.repoPath, cloneUrl, "main");
+        pushedToGitHub = true;
+        if (ghIssueNumber !== undefined && params.closeIssue !== false) {
+          await this.github.closeIssue(
+            params.productId,
+            ghIssueNumber,
+            local.commitSha,
+          );
+        }
+      } catch (err) {
+        params.onWarning?.(
+          `GitHub push failed (kept local commit ${local.commitSha.slice(0, 10)}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    return {
+      ...local,
+      repoUrl,
+      githubIssueNumber: ghIssueNumber,
+      githubIssueUrl: ghIssueUrl,
+      pushedToGitHub,
+    };
+  }
+
   getLatestCommitSha(productId: string): string | undefined {
     const repoPath = this.getRepoPath(productId);
     if (!existsSync(join(repoPath, ".git"))) {
@@ -241,3 +349,4 @@ export class ProductHomeManager {
     return readFileSync(full, "utf8");
   }
 }
+
