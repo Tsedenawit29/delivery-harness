@@ -133,20 +133,37 @@ export class GitHubProductPublisher {
       );
     }
 
-    const createUrl = this.config.isOrg
+    const payload = JSON.stringify({
+      name,
+      description: description.slice(0, 300),
+      private: this.config.isPrivate ?? true,
+      auto_init: false,
+    });
+
+    const primaryUrl = this.config.isOrg
       ? `${this.apiBaseUrl}/orgs/${encodeURIComponent(owner)}/repos`
       : `${this.apiBaseUrl}/user/repos`;
 
-    const createRes = await this.fetchImpl(createUrl, {
+    let createRes = await this.fetchImpl(primaryUrl, {
       method: "POST",
       headers: this.headers(),
-      body: JSON.stringify({
-        name,
-        description: description.slice(0, 300),
-        private: this.config.isPrivate ?? true,
-        auto_init: false,
-      }),
+      body: payload,
     });
+
+    // If GITHUB_OWNER_IS_ORG wasn't set but token is org-scoped, retry against /orgs/{owner}/repos
+    if (!createRes.ok && !this.config.isOrg && (createRes.status === 403 || createRes.status === 404)) {
+      const orgRes = await this.fetchImpl(
+        `${this.apiBaseUrl}/orgs/${encodeURIComponent(owner)}/repos`,
+        {
+          method: "POST",
+          headers: this.headers(),
+          body: payload,
+        },
+      );
+      if (orgRes.ok) {
+        createRes = orgRes;
+      }
+    }
 
     if (!createRes.ok) {
       const errBody = await createRes.text();
