@@ -576,8 +576,8 @@ function extractScheduledJobs(corpus: string): MoldSpec["scheduled_jobs"] {
   const seen = new Set<string>();
   const schedMatches = corpus.matchAll(/schedule\.[a-z0-9_.-]+/gi);
   for (const m of schedMatches) {
-    const kind = m[0];
-    if (!seen.has(kind)) {
+    const kind = m[0].replace(/[.,;:]+$/, "");
+    if (kind.length > "schedule.".length && !seen.has(kind)) {
       seen.add(kind);
       jobs.push({
         kind,

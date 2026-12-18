@@ -241,8 +241,9 @@ export class GitHubProductPublisher {
   }
 
   /**
-   * Pushes `branch` of `localRepoPath` to `cloneUrl` using an ephemeral HTTP
-   * Authorization header (never stored on disk in `.git/config`).
+   * Pushes `branch` of `localRepoPath` to `cloneUrl` using Git's `GIT_CONFIG_*`
+   * environment variables (never stored in `.git/config` and never placed in
+   * command-line arguments so secrets can never appear in error messages).
    */
   pushBranch(
     localRepoPath: string,
@@ -254,22 +255,47 @@ export class GitHubProductPublisher {
       "utf8",
     ).toString("base64");
 
-    execFileSync(
-      "git",
-      [
-        "-c",
-        `http.extraheader=AUTHORIZATION: basic ${basic}`,
-        "push",
-        "--force-with-lease",
-        cloneUrl,
-        `HEAD:refs/heads/${branch}`,
-      ],
-      {
-        cwd: localRepoPath,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
+    const env = {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "http.extraheader",
+      GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+    };
+
+    const runPush = (extraArgs: string[]) =>
+      execFileSync(
+        "git",
+        ["push", ...extraArgs, cloneUrl, `HEAD:refs/heads/${branch}`],
+        {
+          cwd: localRepoPath,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          env,
+        },
+      );
+
+    try {
+      runPush([]);
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      if (/non-fast-forward|fetch first|rejected/i.test(msg)) {
+        try {
+          runPush(["--force"]);
+          return;
+        } catch (retryErr) {
+          const clean = (
+            retryErr instanceof Error ? retryErr.message : String(retryErr)
+          ).replace(/(?:basic\s+[A-Za-z0-9+/=]+|github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+)/gi, "[REDACTED]");
+          throw new Error(`git push failed: ${clean.slice(0, 300)}`);
+        }
+      }
+      const clean = msg.replace(
+        /(?:basic\s+[A-Za-z0-9+/=]+|github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+)/gi,
+        "[REDACTED]",
+      );
+      throw new Error(`git push failed: ${clean.slice(0, 300)}`);
+    }
   }
 }
 
