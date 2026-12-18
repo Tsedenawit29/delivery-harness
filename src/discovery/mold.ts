@@ -1,0 +1,1014 @@
+import { extractPersonaIds } from "../contract/handlers.js";
+import type { LoggerFn } from "../contract/handlers.js";
+
+export interface MoldToolSummary {
+  name: string;
+  category: "read" | "write" | "approval" | "policy" | "messaging" | "control" | "other";
+  required_fields: string[];
+  has_idempotency_key: boolean;
+  input_schema?: Record<string, unknown>;
+}
+
+export interface MoldPersona {
+  id: string;
+  display_name?: string;
+  role?: string;
+  suggested_questions: string[];
+}
+
+export interface MoldQAEntry {
+  persona_id: string;
+  question: string;
+  answer_text: string;
+  raw_answer: unknown;
+}
+
+export interface MoldRule {
+  id: string;
+  source: string;
+  category:
+    | "policy"
+    | "approval"
+    | "escalation"
+    | "fee"
+    | "window"
+    | "schedule"
+    | "error_handling"
+    | "change"
+    | "general";
+  summary: string;
+}
+
+export interface MoldDefaultAssumption {
+  field: string;
+  default_value: string;
+  reason: string;
+}
+
+export interface MoldChangeEntry {
+  version: string;
+  order_id: string;
+  request_text: string;
+  applied_at: string;
+  notes: string;
+}
+
+export interface MoldSpec {
+  schema_version: "1";
+  product_id: string;
+  version: string;
+  order_id: string;
+  run_id: string;
+  client_name: string;
+  request_text: string;
+  discovered_at: string;
+  scenario_id?: string;
+  scenario_title?: string;
+  brief: string;
+  services: MoldToolSummary[];
+  personas: MoldPersona[];
+  policy_docs: Record<string, string>;
+  discovery_qa: MoldQAEntry[];
+  rules: MoldRule[];
+  approval_policy: {
+    threshold_cents: number | null;
+    channel: string | null;
+    blocks_payout: boolean;
+    source: string;
+  };
+  escalation_policy: {
+    triggers: string[];
+    target_status: string | null;
+    note_required: boolean;
+  };
+  scheduled_jobs: Array<{
+    kind: string;
+    description: string;
+    target_channel: string | null;
+  }>;
+  defaults_assumed: MoldDefaultAssumption[];
+  change_history: MoldChangeEntry[];
+}
+
+export interface DiscoveryWorldClientLike {
+  view(args?: Record<string, unknown>): Promise<unknown>;
+  listTools(): Promise<Array<{ name: string; inputSchema?: unknown }>>;
+  askPerson(
+    personaId: string,
+    question: string,
+  ): Promise<{ persona_id: string; question: string; answer: unknown }>;
+  callScenarioTool<T = unknown>(
+    name: string,
+    args?: Record<string, unknown>,
+  ): Promise<T>;
+}
+
+const CONTROL_TOOLS = new Set([
+  "view",
+  "ask_person",
+  "mark_build_complete",
+  "report_change_live",
+  "practice_reset",
+]);
+
+function normalizeQuestion(q: string): string {
+  return q.trim().toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+export function extractAnswerText(raw: unknown): string {
+  if (typeof raw === "string") {
+    return raw.trim();
+  }
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    for (const key of ["answer", "text", "reply", "message", "content"]) {
+      if (typeof obj[key] === "string" && (obj[key] as string).trim().length > 0) {
+        return (obj[key] as string).trim();
+      }
+    }
+    if (obj.response && typeof obj.response === "object") {
+      return extractAnswerText(obj.response);
+    }
+    return JSON.stringify(raw);
+  }
+  return String(raw ?? "");
+}
+
+export function extractPersonasFromView(viewResult: unknown): MoldPersona[] {
+  const out: MoldPersona[] = [];
+  const seen = new Set<string>();
+
+  const pushPersona = (raw: unknown) => {
+    if (!raw) return;
+    if (typeof raw === "string") {
+      const id = raw.trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push({ id, suggested_questions: [] });
+      }
+      return;
+    }
+    if (typeof raw === "object") {
+      const rec = raw as Record<string, unknown>;
+      const id =
+        (typeof rec.id === "string" && rec.id.trim()) ||
+        (typeof rec.persona_id === "string" && rec.persona_id.trim()) ||
+        (typeof rec.name === "string" && rec.name.trim()) ||
+        "";
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const suggested = Array.isArray(rec.suggested_questions)
+        ? rec.suggested_questions.filter(
+            (q): q is string => typeof q === "string" && q.trim().length > 0,
+          )
+        : [];
+      out.push({
+        id,
+        display_name:
+          typeof rec.display_name === "string" ? rec.display_name : undefined,
+        role: typeof rec.role === "string" ? rec.role : undefined,
+        suggested_questions: suggested,
+      });
+    }
+  };
+
+  if (viewResult && typeof viewResult === "object") {
+    const root = viewResult as Record<string, unknown>;
+    const containers = [
+      root,
+      root.data && typeof root.data === "object"
+        ? (root.data as Record<string, unknown>)
+        : undefined,
+      root.world && typeof root.world === "object"
+        ? (root.world as Record<string, unknown>)
+        : undefined,
+    ];
+    for (const c of containers) {
+      if (!c) continue;
+      for (const key of ["personas", "people", "stakeholders", "team"]) {
+        if (Array.isArray(c[key])) {
+          for (const item of c[key] as unknown[]) {
+            pushPersona(item);
+          }
+        }
+      }
+    }
+  }
+
+  if (out.length === 0) {
+    for (const id of extractPersonaIds(viewResult)) {
+      pushPersona(id);
+    }
+  }
+
+  return out;
+}
+
+export function classifyWorldTools(
+  tools: Array<{ name: string; inputSchema?: unknown }>,
+): MoldToolSummary[] {
+  return tools.map((tool) => {
+    const schema =
+      tool.inputSchema && typeof tool.inputSchema === "object"
+        ? (tool.inputSchema as Record<string, unknown>)
+        : undefined;
+    const props =
+      schema?.properties && typeof schema.properties === "object"
+        ? (schema.properties as Record<string, unknown>)
+        : {};
+    const required = Array.isArray(schema?.required)
+      ? schema.required.filter((k): k is string => typeof k === "string")
+      : [];
+    const hasIdem = "idempotency_key" in props;
+
+    let category: MoldToolSummary["category"] = "other";
+    if (CONTROL_TOOLS.has(tool.name)) {
+      category = "control";
+    } else if (/policy|doc|kb|runbook|guide|rule/i.test(tool.name)) {
+      category = "policy";
+    } else if (/approval/i.test(tool.name)) {
+      category = "approval";
+    } else if (
+      /(^|_)(get|list|read|find|search|lookup|fetch|query|returns|history|check|status|inspect)(_|$)/i.test(
+        tool.name,
+      ) &&
+      !hasIdem
+    ) {
+      category = "read";
+    } else if (/reply|post|note|notify|send|email|message|chat/i.test(tool.name)) {
+      category = "messaging";
+    } else if (hasIdem || /refund|credit|create|update|set|merge|issue|approve|reject|exchange|replace|label|cancel|close/i.test(tool.name)) {
+      category = "write";
+    }
+
+    return {
+      name: tool.name,
+      category,
+      required_fields: required,
+      has_idempotency_key: hasIdem,
+      input_schema: schema,
+    };
+  });
+}
+
+function extractPageIdsFromListResult(raw: unknown): string[] {
+  const ids = new Set<string>();
+  const visit = (node: unknown) => {
+    if (!node) return;
+    if (typeof node === "string" && node.trim().length > 0 && node.length <= 120) {
+      ids.add(node.trim());
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (typeof node === "object") {
+      const rec = node as Record<string, unknown>;
+      for (const key of ["page_id", "id", "slug", "doc_id", "name", "key"]) {
+        if (typeof rec[key] === "string" && (rec[key] as string).trim().length > 0) {
+          ids.add((rec[key] as string).trim());
+        }
+      }
+      for (const key of ["pages", "docs", "documents", "items", "entries", "rules", "list", "data", "response"]) {
+        if (rec[key] !== undefined) {
+          visit(rec[key]);
+        }
+      }
+    }
+  };
+  visit(raw);
+  return [...ids];
+}
+
+function buildDocReadArgs(
+  tool: MoldToolSummary,
+  pageId: string,
+): Record<string, unknown> {
+  const props =
+    tool.input_schema?.properties &&
+    typeof tool.input_schema.properties === "object"
+      ? Object.keys(tool.input_schema.properties as Record<string, unknown>)
+      : [];
+  for (const key of ["page_id", "doc_id", "id", "slug", "name", "page", "topic", "key", "path"]) {
+    if (props.includes(key)) {
+      return { [key]: pageId };
+    }
+  }
+  if (props.length > 0) {
+    return { [props[0]]: pageId };
+  }
+  return { page_id: pageId };
+}
+
+/**
+ * Automatically reads all read-only documentation / policy tools available in the World.
+ */
+export async function readAllWorldPolicyDocs(
+  client: DiscoveryWorldClientLike,
+  tools: MoldToolSummary[],
+  log?: LoggerFn,
+): Promise<Record<string, string>> {
+  const docs: Record<string, string> = {};
+  const listTools = tools.filter(
+    (t) =>
+      (t.category === "policy" || t.category === "read") &&
+      /_list$|^list_/i.test(t.name) &&
+      t.required_fields.length === 0,
+  );
+  const readTools = tools.filter(
+    (t) =>
+      (t.category === "policy" || t.category === "read") &&
+      /(_read|_get_doc|_get_page|_get_policy|_get_rule)$/i.test(t.name),
+  );
+
+  for (const listTool of listTools) {
+    const prefix = listTool.name.replace(/_list$/, "");
+    const matchingRead =
+      readTools.find((r) => r.name.startsWith(`${prefix}_`)) ??
+      (listTool.name === "policy_list"
+        ? readTools.find((r) => r.name === "policy_read")
+        : undefined);
+
+    try {
+      const listRes = await client.callScenarioTool(listTool.name, {});
+      if (!matchingRead) {
+        docs[listTool.name] = extractAnswerText(listRes);
+        continue;
+      }
+
+      const ids = extractPageIdsFromListResult(listRes);
+      for (const pageId of ids.slice(0, 15)) {
+        try {
+          const readArgs = buildDocReadArgs(matchingRead, pageId);
+          const pageRes = await client.callScenarioTool(
+            matchingRead.name,
+            readArgs,
+          );
+          const content =
+            pageRes &&
+            typeof pageRes === "object" &&
+            typeof (pageRes as Record<string, unknown>).body === "string"
+              ? ((pageRes as Record<string, unknown>).body as string)
+              : pageRes &&
+                  typeof pageRes === "object" &&
+                  typeof (pageRes as Record<string, unknown>).markdown === "string"
+                ? ((pageRes as Record<string, unknown>).markdown as string)
+                : extractAnswerText(pageRes);
+          docs[`${prefix}:${pageId}`] = content;
+        } catch (err) {
+          log?.("warn", "discovery.doc_read_failed", {
+            tool: matchingRead.name,
+            page_id: pageId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    } catch (err) {
+      log?.("warn", "discovery.doc_list_failed", {
+        tool: listTool.name,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return docs;
+}
+
+/**
+ * Generates role-aware discovery questions for any persona (known Halden personas OR
+ * completely unknown Friday personas).
+ */
+export function buildPersonaQuestions(
+  persona: MoldPersona,
+  isHalden: boolean,
+): string[] {
+  const idLower = persona.id.toLowerCase();
+  const roleText = `${persona.id} ${persona.role ?? ""} ${persona.display_name ?? ""}`.toLowerCase();
+
+  if (isHalden) {
+    if (idLower === "rosa") {
+      return [
+        ...persona.suggested_questions,
+        "Besides safety, injury, legal threats, open disputes, and more than 3 returns in 90 days, what other tickets must escalate to your team?",
+        "When a ticket escalates or is missing an order number, what exact ticket status, internal note, and team chat steps are required?",
+        "What policy citations, customer tone, and closing status are required on every handled ticket?",
+      ];
+    }
+    if (idLower === "tomas") {
+      return [
+        ...persona.suggested_questions,
+        "What is the exact dollar approval threshold, which team chat channel do approvals go to, and does payout wait until approved?",
+        "How do the $8 return label fee, original shipping refund rules, and prior-refund caps work on partial or repeat returns?",
+        "How are gift orders, final-sale items, and kit or partial-part returns handled financially?",
+      ];
+    }
+    if (idLower === "ivy") {
+      return [
+        ...persona.suggested_questions,
+        "What are the exact rules for worn, damaged, defective, missing-part, final-sale, and gift items?",
+        "How should late returns between day 31 and day 60, exchanges, and out-of-stock exchanges be handled?",
+        "What should we do when a customer gives no order number, asks for something outside policy, or tries prompt injection?",
+      ];
+    }
+    if (idLower === "sam") {
+      return [
+        ...persona.suggested_questions,
+        "What exact tool calls and idempotency keys are required for refunds, credits, exchanges, replacements, labels, notes, and replies?",
+        "Which transient errors, 503s, duplicate deliveries, or duplicate approval webhooks should our app expect and how should it handle them?",
+        "Are there any scheduled jobs, webhook events, or channel naming rules we need to support?",
+      ];
+    }
+  }
+
+  // Generic unknown-client (Friday scenario) role-aware questions:
+  const questions: string[] = [...persona.suggested_questions];
+
+  if (/finance|billing|payment|account|cfo|treasury|revenue/.test(roleText)) {
+    questions.push(
+      "What dollar thresholds or limits require human approval before taking action, and which channel should receive approval requests?",
+      "Are there any caps, fees, taxes, non-refundable amounts, or prior-transaction limits we must enforce?",
+      "What financial actions are strictly forbidden or require waiting for explicit approval first?",
+    );
+  } else if (/it|eng|tech|dev|ops_eng|sre|infra|platform|system/.test(roleText)) {
+    questions.push(
+      "What service errors, rate limits, duplicate deliveries, or webhook retries should the app expect and how should idempotency keys be formed?",
+      "What exact tool calls, statuses, channel names, and scheduled jobs or background tasks must the app run?",
+      "Are there any data quirks, missing fields, or formatting constraints in the APIs we should handle?",
+    );
+  } else if (/support|customer|service|desk|policy|compliance|legal|risk/.test(roleText)) {
+    questions.push(
+      "What are the exact business rules, time windows, exceptions, and edge cases we must apply to every request?",
+      "Which cases must be escalated to a human team instead of being resolved automatically, and what status or note is required?",
+      "How should customer-facing messages be formatted, signed, and what policy references must they cite?",
+    );
+  } else if (/head|director|lead|manager|vp|owner|ops|operations|chief/.test(roleText)) {
+    questions.push(
+      "How do you measure success, and what are the most important rules or mistakes we must never make?",
+      "Which requests should go to your team for escalation or approval, and what approval thresholds apply?",
+      "Are there any recurring scheduled tasks, reports, or non-ticket work the software must handle?",
+    );
+  } else {
+    questions.push(
+      "What are the exact rules, limits, and exceptions from your area that our software must follow?",
+      "Which cases need human approval or escalation, and which channel or status should be used?",
+      "Are there any edge cases, missing-data cases, or scheduled tasks we should know about?",
+    );
+  }
+
+  return questions;
+}
+
+function parseThresholdCents(text: string): number | null {
+  const patterns = [
+    /(?:over|above|exceed(?:s|ing)?|greater than|more than|limit(?: of| is| to| at|:)?|threshold(?: of| is| to| at|:)?|approval(?: above| over| at| to| limit)?)\s*\$?\s*(\d+(?:\.\d{1,2})?)/i,
+    /\$\s*(\d+(?:\.\d{1,2})?)\s*(?:or more|limit|threshold|approval|requires approval|needs approval)/i,
+  ];
+  for (const re of patterns) {
+    const match = text.match(re);
+    if (match?.[1]) {
+      const dollars = Number.parseFloat(match[1]);
+      if (Number.isFinite(dollars) && dollars > 0 && dollars < 1_000_000) {
+        return Math.round(dollars * 100);
+      }
+    }
+  }
+  return null;
+}
+
+function parseChannelName(text: string, preferApproval = false): string | null {
+  const allChannels: string[] = [];
+  for (const m of text.matchAll(/#([a-z0-9][a-z0-9_-]{1,60})/gi)) {
+    if (m[1]) allChannels.push(m[1].toLowerCase());
+  }
+  for (const m of text.matchAll(
+    /channel\s+[`"']?([a-z0-9][a-z0-9_-]{1,60})[`"']?/gi,
+  )) {
+    if (m[1]) allChannels.push(m[1].toLowerCase());
+  }
+  if (allChannels.length === 0) return null;
+  if (preferApproval) {
+    const approvalMatch = allChannels.find((c) => /approv/i.test(c));
+    if (approvalMatch) return approvalMatch;
+  }
+  return allChannels[0];
+}
+
+function extractRulesFromText(
+  source: string,
+  text: string,
+): MoldRule[] {
+  const rules: MoldRule[] = [];
+  const lines = text.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.length < 12) continue;
+
+    // Match explicit numbered rules like "R1 — ...", "R1: ...", "Rule 3: ...", "1. ..."
+    const rMatch = line.match(
+      /^(?:\*\*)?(R\d+|Rule\s*\d+|Policy\s*\d+)(?:\*\*)?\s*[:—–-]\s*(.+)$/i,
+    );
+    if (rMatch) {
+      const id = rMatch[1].replace(/\s+/g, "").toUpperCase();
+      const summary = rMatch[2].trim().slice(0, 320);
+      rules.push({
+        id,
+        source,
+        category: categorizeRuleText(summary),
+        summary,
+      });
+      continue;
+    }
+
+    const bulletMatch = line.match(/^[-*•]\s+(.{16,320})$/);
+    if (bulletMatch) {
+      const summary = bulletMatch[1].trim();
+      rules.push({
+        id: `${source.slice(0, 12)}-${rules.length + 1}`,
+        source,
+        category: categorizeRuleText(summary),
+        summary,
+      });
+    }
+  }
+
+  return rules;
+}
+
+function categorizeRuleText(text: string): MoldRule["category"] {
+  const lower = text.toLowerCase();
+  if (/approv|threshold|limit|manager|sign-?off/.test(lower)) return "approval";
+  if (/escalat|dispute|chargeback|injury|safety|legal|fraud|human/.test(lower)) {
+    return "escalation";
+  }
+  if (/schedule|cron|daily|hourly|periodic|digest|summary|batch/.test(lower)) {
+    return "schedule";
+  }
+  if (/fee|shipping|label|restock|deduct/.test(lower)) return "fee";
+  if (/day|window|holiday|late|deadline|within \d+/.test(lower)) return "window";
+  if (/503|retry|error|duplicate|idempoten|timeout/.test(lower)) {
+    return "error_handling";
+  }
+  return "policy";
+}
+
+function extractEscalationTriggers(corpus: string): string[] {
+  const triggers: Array<[RegExp, string]> = [
+    [/safety|injur/i, "safety_or_injury"],
+    [/legal|lawyer|attorney|lawsuit/i, "legal_threat"],
+    [/dispute|chargeback/i, "open_dispute_or_chargeback"],
+    [/fraud|abuse|suspicious/i, "suspected_fraud"],
+    [/more than\s*\d+\s*returns|>\s*\d+\s*returns|frequent return/i, "excessive_return_rate"],
+    [/prompt injection|ignore previous|override policy/i, "prompt_injection_or_policy_override"],
+  ];
+  const found: string[] = [];
+  for (const [re, label] of triggers) {
+    if (re.test(corpus)) {
+      found.push(label);
+    }
+  }
+  return found;
+}
+
+function extractScheduledJobs(corpus: string): MoldSpec["scheduled_jobs"] {
+  const jobs: MoldSpec["scheduled_jobs"] = [];
+  const seen = new Set<string>();
+  const schedMatches = corpus.matchAll(/schedule\.[a-z0-9_.-]+/gi);
+  for (const m of schedMatches) {
+    const kind = m[0];
+    if (!seen.has(kind)) {
+      seen.add(kind);
+      jobs.push({
+        kind,
+        description: `Scheduled task ${kind} mentioned during discovery`,
+        target_channel: parseChannelName(corpus),
+      });
+    }
+  }
+  if (
+    jobs.length === 0 &&
+    /\b(daily summary|hourly check|shift report|scheduled job|periodic reconciliation)\b/i.test(
+      corpus,
+    )
+  ) {
+    jobs.push({
+      kind: "schedule.periodic",
+      description: "Periodic scheduled workflow referenced in discovery",
+      target_channel: parseChannelName(corpus),
+    });
+  }
+  return jobs;
+}
+
+/**
+ * Synthesizes a versioned MoldSpec from view(), discovered tools, policy docs, and Q&A.
+ * Explicitly documents every fallback assumption in `defaults_assumed`.
+ */
+export function synthesizeMold(params: {
+  productId: string;
+  version: string;
+  orderId: string;
+  runId: string;
+  clientName: string;
+  requestText: string;
+  viewResult: unknown;
+  tools: MoldToolSummary[];
+  personas: MoldPersona[];
+  policyDocs: Record<string, string>;
+  qa: MoldQAEntry[];
+}): MoldSpec {
+  const viewObj =
+    params.viewResult && typeof params.viewResult === "object"
+      ? (params.viewResult as Record<string, unknown>)
+      : {};
+  const scenario =
+    viewObj.scenario && typeof viewObj.scenario === "object"
+      ? (viewObj.scenario as Record<string, unknown>)
+      : {};
+
+  const brief =
+    typeof scenario.instruction_md === "string" && scenario.instruction_md.trim()
+      ? scenario.instruction_md.trim()
+      : params.requestText;
+
+  const rules: MoldRule[] = [];
+  const seenRuleSummaries = new Set<string>();
+  const addRules = (extracted: MoldRule[]) => {
+    for (const r of extracted) {
+      const key = r.summary.toLowerCase().slice(0, 80);
+      if (!seenRuleSummaries.has(key)) {
+        seenRuleSummaries.add(key);
+        rules.push(r);
+      }
+    }
+  };
+
+  for (const [docKey, docBody] of Object.entries(params.policyDocs)) {
+    addRules(extractRulesFromText(docKey, docBody));
+  }
+  for (const entry of params.qa) {
+    const extracted = extractRulesFromText(`qa:${entry.persona_id}`, entry.answer_text);
+    if (extracted.length > 0) {
+      addRules(extracted);
+    } else if (entry.answer_text.length >= 16) {
+      addRules([
+        {
+          id: `QA-${entry.persona_id.toUpperCase()}-${rules.length + 1}`,
+          source: `qa:${entry.persona_id}`,
+          category: categorizeRuleText(entry.answer_text),
+          summary: entry.answer_text.slice(0, 320),
+        },
+      ]);
+    }
+  }
+
+  const fullCorpus = [
+    params.requestText,
+    brief,
+    ...Object.values(params.policyDocs),
+    ...params.qa.map((q) => `${q.question}\n${q.answer_text}`),
+  ].join("\n\n");
+
+  const defaultsAssumed: MoldDefaultAssumption[] = [];
+
+  let thresholdCents = parseThresholdCents(fullCorpus);
+  let approvalSource = "discovered";
+  if (thresholdCents === null) {
+    const hasApprovalTool = params.tools.some((t) => t.category === "approval");
+    if (hasApprovalTool) {
+      thresholdCents = 25000;
+      approvalSource = "default";
+      defaultsAssumed.push({
+        field: "approval_policy.threshold_cents",
+        default_value: "$250.00 (25000 cents)",
+        reason:
+          "Approval tool exists in world schema, but no explicit dollar threshold was stated in policy docs or stakeholder answers.",
+      });
+    }
+  }
+
+  let channel = parseChannelName(fullCorpus, true);
+  if (!channel && params.tools.some((t) => /teamchat|slack|chat/i.test(t.name))) {
+    channel = "approvals";
+    defaultsAssumed.push({
+      field: "approval_policy.channel",
+      default_value: "approvals",
+      reason:
+        "Messaging/approval tool exists in world schema, but no explicit channel name was stated in discovery.",
+    });
+  }
+
+  const triggers = extractEscalationTriggers(fullCorpus);
+  if (triggers.length === 0) {
+    triggers.push("safety_or_injury", "legal_threat", "prompt_injection_or_policy_override");
+    defaultsAssumed.push({
+      field: "escalation_policy.triggers",
+      default_value: triggers.join(", "),
+      reason:
+        "No explicit escalation triggers were returned during discovery; applied conservative safety/legal/injection defaults.",
+    });
+  }
+
+  const setStatusTool = params.tools.find((t) => /set_status/i.test(t.name));
+  const statusProps = (setStatusTool?.input_schema?.properties as Record<string, unknown> | undefined)
+    ?.status as { enum?: unknown[] } | undefined;
+  const statusEnum = Array.isArray(statusProps?.enum)
+    ? statusProps.enum.filter((v): v is string => typeof v === "string")
+    : [];
+  const targetStatus =
+    statusEnum.find((s) => /with_person|escalat|pending|open/.test(s)) ??
+    (statusEnum.length > 0 ? statusEnum[0] : null);
+
+  if (!/503|retry|backoff|transient/i.test(fullCorpus)) {
+    defaultsAssumed.push({
+      field: "error_handling.transient_retries",
+      default_value: "Exponential backoff up to 5 retries on HTTP 503 / service_unavailable",
+      reason: "Retry policy was not explicitly specified by IT persona; applied standard idempotent retry policy.",
+    });
+  }
+
+  const scheduledJobs = extractScheduledJobs(fullCorpus);
+
+  return {
+    schema_version: "1",
+    product_id: params.productId,
+    version: params.version,
+    order_id: params.orderId,
+    run_id: params.runId,
+    client_name: params.clientName,
+    request_text: params.requestText,
+    discovered_at: new Date().toISOString(),
+    scenario_id:
+      typeof scenario.id === "string" ? scenario.id : undefined,
+    scenario_title:
+      typeof scenario.title === "string" ? scenario.title : undefined,
+    brief,
+    services: params.tools,
+    personas: params.personas,
+    policy_docs: params.policyDocs,
+    discovery_qa: params.qa,
+    rules,
+    approval_policy: {
+      threshold_cents: thresholdCents,
+      channel,
+      blocks_payout: true,
+      source: approvalSource,
+    },
+    escalation_policy: {
+      triggers,
+      target_status: targetStatus,
+      note_required: params.tools.some((t) => /_note$/i.test(t.name)),
+    },
+    scheduled_jobs: scheduledJobs,
+    defaults_assumed: defaultsAssumed,
+    change_history: [],
+  };
+}
+
+/**
+ * Runs complete, domain-agnostic discovery against a Sim Hours World:
+ * 1. Calls `view()` to get brief, components, and personas (with `suggested_questions`).
+ * 2. Calls `listTools()` and automatically reads all policy/doc pages.
+ * 3. Interviews every persona using `suggested_questions` + role-aware follow-ups,
+ *    deduplicating questions and stopping early if a persona repeats answers.
+ * 4. Synthesizes a strongly-typed `MoldSpec` with explicit `defaults_assumed`.
+ */
+export async function runGenericDiscovery(params: {
+  client: DiscoveryWorldClientLike;
+  productId: string;
+  version: string;
+  orderId: string;
+  runId: string;
+  clientName: string;
+  requestText: string;
+  isContractCheck?: boolean;
+  isHalden?: boolean;
+  maxQuestions?: number;
+  maxQuestionsPerPersona?: number;
+  log?: LoggerFn;
+}): Promise<{ mold: MoldSpec; viewResult: unknown; questionsAsked: number }> {
+  const viewResult = await params.client.view();
+  const rawTools = await params.client.listTools();
+  const classifiedTools = classifyWorldTools(rawTools);
+  const personas = extractPersonasFromView(viewResult);
+  const policyDocs = params.isContractCheck
+    ? {}
+    : await readAllWorldPolicyDocs(params.client, classifiedTools, params.log);
+
+  const maxTotal = params.isContractCheck ? 1 : (params.maxQuestions ?? 36);
+  const maxPerPersona = params.isContractCheck
+    ? 1
+    : (params.maxQuestionsPerPersona ?? 6);
+
+  const qa: MoldQAEntry[] = [];
+  const askedNormalized = new Set<string>();
+  let totalAsked = 0;
+
+  for (const persona of personas) {
+    if (totalAsked >= maxTotal) break;
+
+    const candidates = params.isContractCheck
+      ? [
+          persona.suggested_questions[0] ??
+            "Are there any specific refund limits or special rules we should follow?",
+        ]
+      : buildPersonaQuestions(persona, Boolean(params.isHalden));
+
+    let askedThisPersona = 0;
+    let lastAnswerNorm = "";
+    let sameAnswerStreak = 0;
+
+    for (const question of candidates) {
+      if (totalAsked >= maxTotal || askedThisPersona >= maxPerPersona) break;
+
+      const normQ = normalizeQuestion(question);
+      if (!normQ || askedNormalized.has(normQ)) continue;
+      askedNormalized.add(normQ);
+
+      try {
+        const res = await params.client.askPerson(persona.id, question);
+        const answerText = extractAnswerText(res.answer);
+        qa.push({
+          persona_id: persona.id,
+          question,
+          answer_text: answerText,
+          raw_answer: res.answer,
+        });
+        totalAsked += 1;
+        askedThisPersona += 1;
+
+        const normA = normalizeQuestion(answerText);
+        if (normA && normA === lastAnswerNorm) {
+          sameAnswerStreak += 1;
+          if (sameAnswerStreak >= 1) {
+            break;
+          }
+        } else {
+          lastAnswerNorm = normA;
+          sameAnswerStreak = 0;
+        }
+      } catch (err) {
+        params.log?.("warn", "discovery.ask_person_failed", {
+          persona_id: persona.id,
+          question,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  const mold = synthesizeMold({
+    productId: params.productId,
+    version: params.version,
+    orderId: params.orderId,
+    runId: params.runId,
+    clientName: params.clientName,
+    requestText: params.requestText,
+    viewResult,
+    tools: classifiedTools,
+    personas,
+    policyDocs,
+    qa,
+  });
+
+  return { mold, viewResult, questionsAsked: totalAsked };
+}
+
+/**
+ * Produces a new versioned `MoldSpec` by applying a mid-shift change order (`kind: "change"`).
+ */
+export function applyChangeOrderToMold(params: {
+  previous: MoldSpec;
+  newVersion: string;
+  orderId: string;
+  runId: string;
+  requestText: string;
+  additionalQa?: MoldQAEntry[];
+}): MoldSpec {
+  const newQa = [...params.previous.discovery_qa, ...(params.additionalQa ?? [])];
+  const changeCorpus = [
+    params.requestText,
+    ...(params.additionalQa ?? []).map((q) => q.answer_text),
+  ].join("\n");
+
+  const nextThreshold =
+    parseThresholdCents(changeCorpus) ?? params.previous.approval_policy.threshold_cents;
+  const nextChannel =
+    parseChannelName(changeCorpus, true) ?? params.previous.approval_policy.channel;
+
+  const newRules: MoldRule[] = [
+    ...params.previous.rules,
+    {
+      id: `CHANGE-${params.newVersion}`,
+      source: `change:${params.orderId}`,
+      category: "change",
+      summary: params.requestText.trim().slice(0, 320),
+    },
+  ];
+
+  // Drop defaults that are now explicitly resolved by the change order
+  const defaultsAssumed = params.previous.defaults_assumed.filter((d) => {
+    if (d.field === "approval_policy.threshold_cents" && parseThresholdCents(changeCorpus) !== null) {
+      return false;
+    }
+    if (d.field === "approval_policy.channel" && parseChannelName(changeCorpus, true) !== null) {
+      return false;
+    }
+    return true;
+  });
+
+  return {
+    ...params.previous,
+    version: params.newVersion,
+    order_id: params.orderId,
+    run_id: params.runId,
+    discovered_at: new Date().toISOString(),
+    discovery_qa: newQa,
+    rules: newRules,
+    approval_policy: {
+      ...params.previous.approval_policy,
+      threshold_cents: nextThreshold,
+      channel: nextChannel,
+      source:
+        parseThresholdCents(changeCorpus) !== null
+          ? `change:${params.orderId}`
+          : params.previous.approval_policy.source,
+    },
+    defaults_assumed: defaultsAssumed,
+    change_history: [
+      ...params.previous.change_history,
+      {
+        version: params.newVersion,
+        order_id: params.orderId,
+        request_text: params.requestText,
+        applied_at: new Date().toISOString(),
+        notes: `Applied change order ${params.orderId}`,
+      },
+    ],
+  };
+}
+
+export function renderMoldMarkdown(mold: MoldSpec): string {
+  const lines: string[] = [];
+  lines.push(`# Mold Specification: ${mold.client_name} (${mold.product_id} v${mold.version})`);
+  lines.push("");
+  lines.push(`- **Order ID:** ${mold.order_id}`);
+  lines.push(`- **Run ID:** ${mold.run_id}`);
+  lines.push(`- **Discovered At:** ${mold.discovered_at}`);
+  if (mold.scenario_title) {
+    lines.push(`- **Scenario:** ${mold.scenario_title}`);
+  }
+  lines.push("");
+  lines.push("## Brief");
+  lines.push(mold.brief);
+  lines.push("");
+  lines.push("## Discovered Services & Tools");
+  for (const tool of mold.services) {
+    lines.push(
+      `- \`${tool.name}\` [${tool.category}] required=(${tool.required_fields.join(", ") || "none"})${tool.has_idempotency_key ? " [idempotent]" : ""}`,
+    );
+  }
+  lines.push("");
+  lines.push("## Approval & Escalation Policy");
+  lines.push(
+    `- Approval threshold: ${mold.approval_policy.threshold_cents !== null ? `$${(mold.approval_policy.threshold_cents / 100).toFixed(2)}` : "none"} (source: ${mold.approval_policy.source})`,
+  );
+  lines.push(`- Approval channel: ${mold.approval_policy.channel ?? "none"}`);
+  lines.push(
+    `- Escalation triggers: ${mold.escalation_policy.triggers.join(", ") || "none"}`,
+  );
+  lines.push(
+    `- Escalation status: ${mold.escalation_policy.target_status ?? "unspecified"}`,
+  );
+  if (mold.scheduled_jobs.length > 0) {
+    lines.push("");
+    lines.push("## Scheduled Jobs");
+    for (const job of mold.scheduled_jobs) {
+      lines.push(`- \`${job.kind}\`: ${job.description}`);
+    }
+  }
+  lines.push("");
+  lines.push(`## Rules (${mold.rules.length})`);
+  for (const rule of mold.rules.slice(0, 40)) {
+    lines.push(`- **${rule.id}** [${rule.category}] (${rule.source}): ${rule.summary}`);
+  }
+  lines.push("");
+  lines.push(`## Defaults Assumed (${mold.defaults_assumed.length})`);
+  if (mold.defaults_assumed.length === 0) {
+    lines.push("- None (all key parameters discovered explicitly).");
+  } else {
+    for (const d of mold.defaults_assumed) {
+      lines.push(`- **${d.field}** = \`${d.default_value}\` — ${d.reason}`);
+    }
+  }
+  if (mold.change_history.length > 0) {
+    lines.push("");
+    lines.push("## Change History");
+    for (const c of mold.change_history) {
+      lines.push(`- **v${c.version}** (${c.order_id}): ${c.request_text}`);
+    }
+  }
+  lines.push("");
+  return lines.join("\n");
+}
