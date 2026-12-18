@@ -549,6 +549,7 @@ export function normalizeWorldOrder(
     raw,
   );
   let rec: Record<string, unknown> | undefined;
+  let parentObj: Record<string, unknown> | undefined;
   if (Array.isArray(unwrapped)) {
     rec =
       (fallbackOrderId
@@ -563,6 +564,7 @@ export function normalizeWorldOrder(
       (unwrapped[0] as Record<string, unknown> | undefined);
   } else if (unwrapped && typeof unwrapped === "object") {
     const obj = unwrapped as Record<string, unknown>;
+    parentObj = obj;
     const listCandidate = Array.isArray(obj.orders)
       ? obj.orders
       : Array.isArray(obj.results)
@@ -642,21 +644,31 @@ export function normalizeWorldOrder(
   let shippingCents = toMinorUnitsCents(
     rec,
     ["shipping_cents", "shipping_minor", "shipping_amount_cents"],
-    ["shipping", "shipping_amount"],
+    ["shipping", "shipping_amount", "shipping_fee"],
     0,
   );
+  if (shippingCents === 0 && parentObj && parentObj !== rec) {
+    shippingCents = toMinorUnitsCents(
+      parentObj,
+      ["shipping_cents", "shipping_minor", "shipping_amount_cents"],
+      ["shipping", "shipping_amount", "shipping_fee"],
+      0,
+    );
+  }
 
-  const rawItems = Array.isArray(rec.lines)
-    ? rec.lines
-    : Array.isArray(rec.order_lines)
-      ? rec.order_lines
-      : Array.isArray(rec.items)
-        ? rec.items
-        : Array.isArray(rec.line_items)
-          ? rec.line_items
-          : Array.isArray(rec.products)
-            ? rec.products
-            : [];
+  const findLineArray = (source?: Record<string, unknown>): unknown[] | undefined => {
+    if (!source) return undefined;
+    for (const key of ["lines", "order_lines", "items", "line_items", "products"]) {
+      if (Array.isArray(source[key])) {
+        return source[key] as unknown[];
+      }
+    }
+    return undefined;
+  };
+  const rawItems =
+    findLineArray(rec) ??
+    (parentObj && parentObj !== rec ? findLineArray(parentObj) : undefined) ??
+    [];
   const productEntries: Array<Record<string, unknown>> = [];
   for (const rawEntry of rawItems) {
     if (!rawEntry || typeof rawEntry !== "object") {
@@ -862,6 +874,19 @@ export function normalizeWorldOrder(
     }
   }
 
+  const hasOpenDispute = Boolean(
+    rec.open_dispute ??
+      rec.has_open_dispute ??
+      rec.dispute ??
+      rec.disputed ??
+      (parentObj && parentObj !== rec
+        ? (parentObj.open_dispute ??
+          parentObj.has_open_dispute ??
+          parentObj.dispute ??
+          parentObj.disputed)
+        : false),
+  );
+
   return {
     order_id: orderId,
     customer_id: customerId,
@@ -870,7 +895,12 @@ export function normalizeWorldOrder(
     shipping_cents: shippingCents,
     is_holiday_window:
       typeof rec.is_holiday_window === "boolean" ? rec.is_holiday_window : undefined,
-    is_gift: Boolean(rec.is_gift ?? rec.gift),
+    is_gift: Boolean(
+      rec.is_gift ??
+        rec.gift ??
+        (parentObj && parentObj !== rec ? (parentObj.is_gift ?? parentObj.gift) : false),
+    ),
+    open_dispute: hasOpenDispute,
     items,
   };
 }

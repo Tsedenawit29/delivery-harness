@@ -3,9 +3,26 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ContractHandlers } from "./handlers.js";
+import { normalizeWorldOrder } from "../apps/halden/handler.js";
+import { evaluateRefundPolicy, HALDEN_V1_POLICY_CONFIG } from "../apps/halden/policy.js";
 import { createStore, HarnessStore } from "../storage/db.js";
 
 const noopLog = () => {};
+
+async function waitForOrderTerminalState(
+  h: ContractHandlers,
+  orderId: string,
+  timeoutMs = 2000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const st = h.orderStatus({ order_id: orderId }).state;
+    if (st === "live" || st === "failed") {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+}
 
 describe("ContractHandlers (Factory contract v1)", () => {
   let store: HarnessStore;
@@ -184,6 +201,8 @@ describe("ContractHandlers (Factory contract v1)", () => {
 
     const newProductHandlers = new ContractHandlers(store, noopLog, {
       moldPath,
+      productsDir: join(tempDir, "products"),
+      holdoutsDir: join(tempDir, "holdouts"),
       worldClientFactory: () => mockWorldClient,
     });
 
@@ -199,7 +218,7 @@ describe("ContractHandlers (Factory contract v1)", () => {
       });
       expect(res).toEqual({ accepted: true, product_id: "halden-refund-desk" });
 
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      await waitForOrderTerminalState(newProductHandlers, "ord-np-1");
 
       expect(observedStates).toEqual([
         "discovering",
@@ -216,10 +235,14 @@ describe("ContractHandlers (Factory contract v1)", () => {
       expect(new Set(mockWorldClient.askPerson.mock.calls.map((c) => c[0]))).toEqual(
         new Set(["rosa", "tomas", "ivy", "sam"]),
       );
-      expect(mockWorldClient.markBuildComplete).toHaveBeenCalledWith("ord-np-1", {
-        version: "1.0.0",
-        product_id: "halden-refund-desk",
-      });
+      expect(mockWorldClient.markBuildComplete).toHaveBeenCalledWith(
+        "ord-np-1",
+        expect.objectContaining({
+          version: "1.0.0",
+          product_id: "halden-refund-desk",
+          image_digest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+        }),
+      );
       expect(mockWorldClient.close).toHaveBeenCalledTimes(1);
 
       const mold = JSON.parse(readFileSync(moldPath, "utf8")) as Record<string, unknown>;
@@ -417,6 +440,8 @@ describe("ContractHandlers (Factory contract v1)", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "harness-check-"));
     const checkHandlers = new ContractHandlers(store, noopLog, {
       moldPath: join(tempDir, "mold.json"),
+      productsDir: join(tempDir, "products"),
+      holdoutsDir: join(tempDir, "holdouts"),
     });
 
     try {
@@ -432,7 +457,7 @@ describe("ContractHandlers (Factory contract v1)", () => {
         },
       });
 
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await waitForOrderTerminalState(checkHandlers, "check-order_id");
 
       expect(checkHandlers.orderStatus({ order_id: "check-order_id" })).toEqual({
         state: "live",
@@ -454,7 +479,7 @@ describe("ContractHandlers (Factory contract v1)", () => {
         },
       });
 
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await waitForOrderTerminalState(checkHandlers, "check-order_id-change");
 
       expect(checkHandlers.orderStatus({ order_id: "check-order_id-change" })).toEqual({
         state: "live",
@@ -1234,6 +1259,287 @@ describe("ContractHandlers (Factory contract v1)", () => {
       });
     } finally {
       liveHandlers.dispose();
+    }
+  });
+
+  it("normalizeWorldOrder preserves sibling lines array and open_dispute for R11 escalation", () => {
+    const parsed = normalizeWorldOrder(
+      {
+        status: "ok",
+        response: {
+          order: {
+            id: "HO-300",
+            customer: "cust-300",
+            email: "jamie@example.com",
+            delivered_at: "2026-12-01T12:00:00Z",
+            open_dispute: true,
+          },
+          lines: [
+            {
+              line_id: "L-BOOT",
+              name: "Trail Boots",
+              price_cents: 12000,
+              quantity: 1,
+            },
+          ],
+          shipping_cents: 900,
+        },
+      },
+      "HO-300",
+    );
+
+    expect(parsed).not.toBeNull();
+    expect(parsed!.items).toHaveLength(1);
+    expect(parsed!.items[0].line_id).toBe("L-BOOT");
+    expect(parsed!.items[0].unit_price_cents).toBe(12000);
+    expect(parsed!.shipping_cents).toBe(900);
+    expect(parsed!.open_dispute).toBe(true);
+
+    const decision = evaluateRefundPolicy(
+      {
+        ticket_id: "TK-300",
+        virtual_now: "2026-12-15T12:00:00Z",
+        order: parsed,
+        facts: {
+          order_number: "HO-300",
+          email: "jamie@example.com",
+          item: "Trail Boots",
+          reason: "return",
+          defective_or_damaged: false,
+          missing_parts: false,
+          wants_exchange: false,
+          safety_or_legal_threat: false,
+          payment_dispute: false,
+        },
+      },
+      { ...HALDEN_V1_POLICY_CONFIG, livePolicyMode: true },
+    );
+
+    expect(decision.action).toBe("escalate");
+    expect(decision.rules).toContain("R11");
+    expect(decision.amount_cents).toBe(0);
+  });
+
+  it("runs full 5-stage pipeline, product git repo, holdout gate, and Friday generic + schedule routing", async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "vdh-e2e-friday-"));
+    const productsDir = join(tmpRoot, "products");
+    const holdoutsDir = join(tmpRoot, "holdouts");
+    const moldPath = join(tmpRoot, "mold.json");
+
+    const fridayTools = [
+      { name: "claims_list", inputSchema: { type: "object", properties: {}, required: [] } },
+      {
+        name: "claims_get",
+        inputSchema: {
+          type: "object",
+          properties: { claim_id: { type: "string" } },
+          required: ["claim_id"],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: "claims_reply",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ticket_id: { type: "string" },
+            text: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["ticket_id", "text", "idempotency_key"],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: "teamchat_post",
+        inputSchema: {
+          type: "object",
+          properties: {
+            channel: { type: "string" },
+            text: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["channel", "text", "idempotency_key"],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: "teamchat_request_approval",
+        inputSchema: {
+          type: "object",
+          properties: {
+            channel: { type: "string" },
+            subject: { type: "string" },
+            amount: { type: "integer" },
+            reason: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["channel", "subject", "amount", "reason", "idempotency_key"],
+          additionalProperties: false,
+        },
+      },
+    ];
+
+    const callScenarioTool = vi.fn().mockImplementation(async (name: string) => {
+      if (name === "claims_list") return { open: 2 };
+      if (name === "claims_get") {
+        return { claim_id: "CL-10", amount_cents: 8000, text: "Normal warranty claim." };
+      }
+      return { ok: true };
+    });
+
+    const markBuildComplete = vi.fn().mockResolvedValue({ ok: true });
+    const mockWorld = {
+      view: vi.fn().mockResolvedValue({
+        scenario: {
+          id: "friday-unknown",
+          title: "Northwind Warranty",
+          instruction_md: "Handle claims and run schedule.daily_digest to #ops-digest.",
+        },
+        personas: [
+          {
+            id: "maya",
+            role: "finance-lead",
+            suggested_questions: ["What claim limit requires approval?"],
+          },
+        ],
+      }),
+      listTools: vi.fn().mockResolvedValue(fridayTools),
+      askPerson: vi.fn().mockResolvedValue({
+        persona_id: "maya",
+        question: "What claim limit requires approval?",
+        answer: "Anything over $500 needs approval in #claims-approvals.",
+      }),
+      markBuildComplete,
+      callScenarioTool,
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const fridayHandlers = new ContractHandlers(store, noopLog, {
+      moldPath,
+      productsDir,
+      holdoutsDir,
+      worldClientFactory: () => mockWorld,
+      haldenWorldClientFactory: () => ({
+        listTools: mockWorld.listTools,
+        callScenarioTool,
+        close: mockWorld.close,
+      }),
+    });
+
+    try {
+      fridayHandlers.submitOrder({
+        order_id: "nw-order-1",
+        run_id: "run-friday-e2e",
+        kind: "new_product",
+        product_id: "northwind-warranty",
+        client_name: "Northwind Warranty",
+        request_text: "Automate warranty claims and schedule.daily_digest.",
+        world: { mcp_url: "https://world.test/mcp", factory_token: "ft", app_token: "at" },
+      });
+
+      await new Promise((r) => setTimeout(r, 350));
+
+      expect(fridayHandlers.orderStatus({ order_id: "nw-order-1" })).toEqual({
+        state: "live",
+        stage: "active",
+        release: "1.0.0",
+      });
+      expect(markBuildComplete).toHaveBeenCalledTimes(1);
+
+      // Verify all 5 stages recorded in StageLedger
+      const stages = store.listStageRuns({ run_id: "run-friday-e2e" }).map((s) => s.stage);
+      expect(stages).toEqual(["discover", "plan", "implement", "evaluate", "deploy"]);
+
+      // Verify ProductHome git commit SHA exists & HTTP deployment is live
+      const sha = fridayHandlers.getProductHome().getLatestCommitSha("northwind-warranty");
+      expect(sha).toMatch(/^[0-9a-f]{40}$/);
+      const activeDep = fridayHandlers.getDeployer().getActiveDeployment("northwind-warranty");
+      expect(activeDep?.version).toBe("1.0.0");
+      expect(activeDep?.port).toBeGreaterThan(0);
+      expect(activeDep?.imageDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+      // Route schedule.daily_digest through deliver()
+      const schedRes = await fridayHandlers.deliver(
+        {
+          request_id: "sched-req-1",
+          product_id: "northwind-warranty",
+          kind: "schedule.daily_digest",
+          payload: {},
+          virtual_now: "2026-12-18T18:00:00Z",
+        },
+        "run-friday-e2e",
+      );
+      expect(schedRes.status).toBe("handled");
+      expect(schedRes.served_by_version).toBe("1.0.0");
+      expect(callScenarioTool).toHaveBeenCalledWith(
+        "teamchat_post",
+        expect.objectContaining({ channel: "ops-digest" }),
+      );
+
+      // Verify delivery metrics recorded
+      const metrics = store.listDeliveryMetrics({ run_id: "run-friday-e2e" });
+      expect(metrics).toHaveLength(1);
+      expect(metrics[0].kind).toBe("schedule.daily_digest");
+    } finally {
+      fridayHandlers.dispose();
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks release when HoldoutExaminer fails and opens a gate issue without calling markBuildComplete", async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "vdh-gate-block-"));
+    const markBuildComplete = vi.fn().mockResolvedValue({ ok: true });
+
+    const brokenHandlers = new ContractHandlers(store, noopLog, {
+      moldPath: join(tmpRoot, "mold.json"),
+      productsDir: join(tmpRoot, "products"),
+      holdoutsDir: join(tmpRoot, "holdouts"),
+      candidateEvaluator: (input) => ({
+        // Intentionally buggy candidate: always pays out immediately, ignoring approval & cap
+        action: "refund",
+        payout_cents: input.requested_cents + 50000,
+        requires_approval: false,
+        escalated: false,
+        side_effects_executed: 1,
+        rules_cited: [],
+      }),
+      worldClientFactory: () => ({
+        view: vi.fn().mockResolvedValue({ personas: [] }),
+        askPerson: vi.fn().mockResolvedValue({ persona_id: "p", question: "q", answer: "a" }),
+        markBuildComplete,
+        close: vi.fn().mockResolvedValue(undefined),
+      }),
+    });
+
+    try {
+      brokenHandlers.submitOrder({
+        order_id: "broken-order-1",
+        run_id: "run-broken-gate",
+        kind: "new_product",
+        product_id: "broken-app",
+        client_name: "Broken App",
+        request_text: "Needs $250 approval limit.",
+        world: { mcp_url: "https://world.test/mcp", factory_token: "ft" },
+      });
+
+      await new Promise((r) => setTimeout(r, 350));
+
+      expect(brokenHandlers.orderStatus({ order_id: "broken-order-1" }).state).toBe("failed");
+      expect(markBuildComplete).not.toHaveBeenCalled();
+
+      const evalStage = store
+        .listStageRuns({ run_id: "run-broken-gate" })
+        .find((s) => s.stage === "evaluate");
+      expect(evalStage?.outcome).toBe("blocked");
+
+      const gateIssues = store
+        .listIssues({ product_id: "broken-app" })
+        .filter((i) => i.source === "gate");
+      expect(gateIssues.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      brokenHandlers.dispose();
+      rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

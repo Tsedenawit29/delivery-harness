@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { handleGenericMoldDelivery } from "../apps/generic/runtime.js";
 import { type ExtractorOptions } from "../apps/halden/extractor.js";
 import {
   fetchWorldPolicyDocs,
@@ -14,6 +15,26 @@ import {
   mergePolicyConfig,
   parseV2PolicyOverrides,
 } from "../apps/halden/policy.js";
+import {
+  applyChangeOrderToMold,
+  classifyWorldTools,
+  extractAnswerText,
+  extractPersonasFromView,
+  renderMoldMarkdown,
+  runGenericDiscovery,
+  synthesizeMold,
+  type MoldQAEntry,
+  type MoldSpec,
+} from "../discovery/mold.js";
+import { ReleaseDeploymentManager } from "../deploy/deployer.js";
+import {
+  HoldoutExaminer,
+  type CandidateEvaluator,
+} from "../gate/examiner.js";
+import { RunGuardrails } from "../guardrails/guard.js";
+import { StageLedger } from "../ledger/ledger.js";
+import type { GitHubProductPublisher } from "../products/github.js";
+import { ProductHomeManager } from "../products/repo.js";
 import { BlueGreenRouter } from "../router/blueGreen.js";
 import { HarnessStore, type OrderRecord, type WorldConfig } from "../storage/db.js";
 import {
@@ -154,6 +175,11 @@ export interface WorldClientLike {
 
 export interface ContractHandlersOptions {
   moldPath?: string;
+  productsDir?: string;
+  holdoutsDir?: string;
+  githubPublisher?: GitHubProductPublisher;
+  deployer?: ReleaseDeploymentManager;
+  candidateEvaluator?: CandidateEvaluator;
   router?: BlueGreenRouter;
   worldClientFactory?: (world: WorldConfig, log: LoggerFn) => WorldClientLike;
   haldenWorldClientFactory?: (world: WorldConfig, log: LoggerFn) => HaldenWorldClient;
@@ -282,6 +308,12 @@ export class ContractHandlers {
   private readonly log: LoggerFn;
   private readonly moldPath: string;
   private readonly router: BlueGreenRouter;
+  private readonly ledger: StageLedger;
+  private readonly guardrails: RunGuardrails;
+  private readonly products: ProductHomeManager;
+  private readonly deployer: ReleaseDeploymentManager;
+  private readonly examiner: HoldoutExaminer;
+  private readonly candidateEvaluator?: CandidateEvaluator;
   private readonly worldClientFactory: (world: WorldConfig, log: LoggerFn) => WorldClientLike;
   private readonly haldenWorldClientFactory?: (
     world: WorldConfig,
@@ -300,6 +332,14 @@ export class ContractHandlers {
     this.log = log;
     this.moldPath = options.moldPath ?? join(process.cwd(), "data", "mold.json");
     this.router = options.router ?? new BlueGreenRouter(store);
+    this.ledger = new StageLedger(store);
+    this.guardrails = new RunGuardrails(store);
+    const productsDir = options.productsDir ?? join(process.cwd(), "products");
+    const holdoutsDir = options.holdoutsDir ?? join(process.cwd(), "holdouts");
+    this.products = new ProductHomeManager(store, productsDir, options.githubPublisher);
+    this.deployer = options.deployer ?? new ReleaseDeploymentManager(store);
+    this.examiner = new HoldoutExaminer({ holdoutsDir, productsDir });
+    this.candidateEvaluator = options.candidateEvaluator;
     this.worldClientFactory =
       options.worldClientFactory ??
       ((world, logger): WorldClient => createWorldClient(world, "factory_token", logger));
@@ -308,6 +348,22 @@ export class ContractHandlers {
       options.worldClientFactory || options.haldenWorldClientFactory,
     );
     this.extractorOptions = options.extractorOptions;
+  }
+
+  getLedger(): StageLedger {
+    return this.ledger;
+  }
+
+  getGuardrails(): RunGuardrails {
+    return this.guardrails;
+  }
+
+  getProductHome(): ProductHomeManager {
+    return this.products;
+  }
+
+  getDeployer(): ReleaseDeploymentManager {
+    return this.deployer;
   }
 
   getRouter(): BlueGreenRouter {
@@ -501,57 +557,153 @@ export class ContractHandlers {
           : runMeta?.client_name;
 
     const submitOrderId = runMeta?.order_id ?? order?.order_id ?? ticketOrderId;
+    const deliveryKind =
+      typeof input.kind === "string" && input.kind.trim().length > 0
+        ? input.kind.trim()
+        : typeof payloadObj.kind === "string" && payloadObj.kind.trim().length > 0
+          ? payloadObj.kind.trim()
+          : ticketId
+            ? "ticket.created"
+            : "unknown";
+
     const isHaldenProduct =
       /halden/i.test(clientName ?? "") ||
+      /halden/i.test(resolvedProductId) ||
       /^halden-/i.test(submitOrderId ?? "") ||
       /^halden-/i.test(ticketOrderId ?? "");
 
+    const isContractCheckProduct =
+      !isHaldenProduct &&
+      (/contract\s*check/i.test(clientName ?? "") ||
+        /^check-/i.test(submitOrderId ?? "") ||
+        /^CK-/i.test(ticketId ?? ""));
+
+    const isScheduledWork = deliveryKind.startsWith("schedule.");
+    const hasWorldRuntime = Boolean(worldConfig?.mcp_url && isValidHttpUrl(worldConfig.mcp_url));
+    const hasGenericEvent =
+      hasWorldRuntime &&
+      !isContractCheckProduct &&
+      !isHaldenProduct &&
+      (deliveryKind !== "unknown" || Object.keys(payloadObj).length > 0);
+
     let response: DeliverResponse;
+    const deliveryStartedAt = Date.now();
 
-    if (ticketId) {
-      if (!worldConfig?.mcp_url) {
-        throw new Error(
-          `Missing world.mcp_url for ticket delivery ${ticketId} (run ${runId})`,
-        );
-      }
-
-      response = await this.router.withActiveRelease(resolvedProductId, async (release) => {
-        if (isHaldenProduct) {
-          return handleHaldenDelivery({
-            request_id: input.request_id,
-            run_id: runId,
-            product_id: resolvedProductId,
-            active_version: release.version,
-            policy_config: release.policyConfig,
-            world: worldConfig,
-            ticket_id: ticketId,
-            repeat_of: repeatOf,
-            order_id: ticketOrderId,
-            virtual_now: virtualNow,
-            payload: payloadObj,
-            store: this.store,
-            log: this.log,
-            extractorOptions: this.extractorOptions,
-            worldClientFactory: this.haldenWorldClientFactory,
-          });
+    try {
+      if (ticketId || isScheduledWork || hasGenericEvent) {
+        if (!worldConfig?.mcp_url) {
+          throw new Error(
+            `Missing world.mcp_url for delivery ${ticketId ?? input.request_id} (run ${runId})`,
+          );
         }
 
-        return handleContractCheckDelivery({
-          request_id: input.request_id,
-          run_id: runId,
-          active_version: release.version,
-          world: worldConfig,
-          ticket_id: ticketId,
-          repeat_of: repeatOf,
-          order_id: ticketOrderId,
-          payload: payloadObj,
-          store: this.store,
-          log: this.log,
-          worldClientFactory: this.haldenWorldClientFactory,
+        response = await this.router.withActiveRelease(resolvedProductId, async (release) => {
+          if (isScheduledWork) {
+            return handleGenericMoldDelivery({
+              store: this.store,
+              runId,
+              productId: resolvedProductId,
+              requestId: input.request_id,
+              kind: deliveryKind,
+              version: release.version,
+              virtualNow,
+              payload: payloadObj,
+              worldConfig,
+              worldClient: this.haldenWorldClientFactory
+                ? this.haldenWorldClientFactory(worldConfig, this.log)
+                : undefined,
+              log: this.log,
+            });
+          }
+
+          if (isHaldenProduct && ticketId) {
+            return handleHaldenDelivery({
+              request_id: input.request_id,
+              run_id: runId,
+              product_id: resolvedProductId,
+              active_version: release.version,
+              policy_config: release.policyConfig,
+              world: worldConfig,
+              ticket_id: ticketId,
+              repeat_of: repeatOf,
+              order_id: ticketOrderId,
+              virtual_now: virtualNow,
+              payload: payloadObj,
+              store: this.store,
+              log: this.log,
+              extractorOptions: this.extractorOptions,
+              worldClientFactory: this.haldenWorldClientFactory,
+            });
+          }
+
+          if (isContractCheckProduct && ticketId) {
+            return handleContractCheckDelivery({
+              request_id: input.request_id,
+              run_id: runId,
+              active_version: release.version,
+              world: worldConfig,
+              ticket_id: ticketId,
+              repeat_of: repeatOf,
+              order_id: ticketOrderId,
+              payload: payloadObj,
+              store: this.store,
+              log: this.log,
+              worldClientFactory: this.haldenWorldClientFactory,
+            });
+          }
+
+          return handleGenericMoldDelivery({
+            store: this.store,
+            runId,
+            productId: resolvedProductId,
+            requestId: input.request_id,
+            kind: deliveryKind,
+            version: release.version,
+            virtualNow,
+            payload: payloadObj,
+            worldConfig,
+            worldClient: this.haldenWorldClientFactory
+              ? this.haldenWorldClientFactory(worldConfig, this.log)
+              : undefined,
+            log: this.log,
+          });
         });
+      } else {
+        response = this.routeContractCheckDelivery(input, order, resolvedProductId);
+      }
+
+      this.store.recordDeliveryMetric({
+        run_id: runId,
+        product_id: resolvedProductId,
+        request_id: input.request_id,
+        kind: deliveryKind,
+        served_by_version: response.served_by_version ?? "unknown",
+        status: response.status,
+        latency_ms: Date.now() - deliveryStartedAt,
+        retries: 0,
       });
-    } else {
-      response = this.routeContractCheckDelivery(input, order, resolvedProductId);
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      this.store.recordDeliveryMetric({
+        run_id: runId,
+        product_id: resolvedProductId,
+        request_id: input.request_id,
+        kind: deliveryKind,
+        served_by_version: this.router.getActiveRelease(resolvedProductId).version,
+        status: "error",
+        latency_ms: Date.now() - deliveryStartedAt,
+        retries: 0,
+        error: errorMessage.slice(0, 500),
+      });
+      this.store.createIssue({
+        product_id: resolvedProductId,
+        run_id: runId,
+        title: `Delivery failure on ${input.request_id} (${deliveryKind})`,
+        description: errorMessage.slice(0, 1000),
+        source: "watcher",
+        status: "open",
+      });
+      throw err;
     }
 
     this.store.saveDelivery(
@@ -623,6 +775,7 @@ export class ContractHandlers {
       clearTimeout(timer);
     }
     this.pendingWorkers.clear();
+    void this.deployer.shutdownAll();
   }
 
   private scheduleOrderWorker(idempotencyKey: string): void {
@@ -653,8 +806,20 @@ export class ContractHandlers {
       return;
     }
 
+    const runId = order.run_id ?? "no-run";
+    const clientName =
+      typeof order.world.client_name === "string" && order.world.client_name.trim()
+        ? order.world.client_name.trim()
+        : order.product_id;
+    const requestText =
+      typeof order.world.request_text === "string" ? order.world.request_text : "";
+
     let worldClient: WorldClientLike | null = null;
     try {
+      this.guardrails.assertAllowed(runId, {
+        mcpUrl: isValidHttpUrl(order.world.mcp_url) ? order.world.mcp_url : undefined,
+      });
+
       this.store.updateOrderStatusByKey(idempotencyKey, "discovering", "world_discovery");
       this.log("info", "order.worker_stage", { order_id: orderId, state: "discovering" });
 
@@ -664,115 +829,345 @@ export class ContractHandlers {
           typeof order.world.app_token === "string" ||
           typeof order.world.token === "string");
 
+      const isHaldenOrder =
+        /halden/i.test(clientName) ||
+        /halden/i.test(order.product_id) ||
+        /^halden-/i.test(order.order_id);
+      const isContractCheckOrder =
+        !isHaldenOrder &&
+        (/contract\s*check/i.test(clientName) || /^check-/i.test(order.order_id));
+
       let worldView: unknown = null;
       let policyDocs: Array<Record<string, unknown>> = [];
       const peopleAnswers: Record<
         string,
         Array<AskPersonResult | { persona_id: string; question: string; error: string }>
       > = {};
+      let moldSpec!: MoldSpec;
 
-      if (hasWorldConfig) {
-        worldClient = this.worldClientFactory(order.world, this.log);
-        worldView = await worldClient.view();
+      await this.ledger.runStage(
+        {
+          run_id: runId,
+          product_id: order.product_id,
+          release_version: "1.0.0",
+          stage: "discover",
+        },
+        async (setUsage) => {
+          if (hasWorldConfig) {
+            worldClient = this.worldClientFactory(order.world, this.log);
 
-        const personaIds = extractPersonaIds(worldView);
-        this.log("info", "order.view_personas", {
-          order_id: orderId,
-          persona_ids: personaIds,
-        });
-
-        const isHaldenOrder =
-          /halden/i.test(String(order.world.client_name ?? "")) ||
-          /halden/i.test(order.product_id) ||
-          /^halden-/i.test(order.order_id);
-        const maxQuestionsForOrder = isHaldenOrder ? MAX_QUESTIONS_PER_PERSON : 1;
-
-        if (isHaldenOrder && worldClient.listTools && worldClient.callScenarioTool) {
-          const tools = await worldClient.listTools();
-          policyDocs = await fetchWorldPolicyDocs(worldClient as HaldenWorldClient, tools, this.log);
-        }
-
-        const askedQuestions = new Set<string>();
-
-        for (const personaId of personaIds) {
-          peopleAnswers[personaId] = [];
-          const normalizedPersona = personaId.trim().toLowerCase();
-          const roleQuestions =
-            PERSONA_DISCOVERY_QUESTIONS[normalizedPersona] ??
-            FALLBACK_DISCOVERY_QUESTIONS;
-
-          let askedForPersona = 0;
-          for (const question of roleQuestions) {
-            if (askedForPersona >= maxQuestionsForOrder) {
-              break;
-            }
-            const normalizedQuestion = question.trim().toLowerCase();
-            if (askedQuestions.has(normalizedQuestion)) {
-              continue;
-            }
-            askedQuestions.add(normalizedQuestion);
-            askedForPersona += 1;
-
-            try {
-              const ans = await worldClient.askPerson(personaId, question);
-              peopleAnswers[personaId].push(ans);
-            } catch (err) {
-              const errorMessage = err instanceof Error ? err.message : String(err);
-              this.log("error", "order.ask_person_failed", {
-                order_id: orderId,
-                persona_id: personaId,
-                question,
-                error: errorMessage,
+            if (!isHaldenOrder && !isContractCheckOrder && worldClient.listTools && worldClient.callScenarioTool) {
+              // Full dynamic multi-persona discovery for any unknown Friday client
+              const disc = await runGenericDiscovery({
+                client: {
+                  view: (args) => worldClient!.view(args),
+                  listTools: () => worldClient!.listTools!(),
+                  askPerson: (pid, q) => worldClient!.askPerson(pid, q),
+                  callScenarioTool: (name, args) => worldClient!.callScenarioTool!(name, args),
+                },
+                productId: order.product_id,
+                version: "1.0.0",
+                orderId: order.order_id,
+                runId,
+                clientName,
+                requestText,
+                isContractCheck: false,
+                isHalden: false,
+                log: this.log,
               });
-              peopleAnswers[personaId].push({
-                persona_id: personaId,
-                question,
-                error: errorMessage,
-              });
+              worldView = disc.viewResult;
+              moldSpec = disc.mold;
+              for (const qa of disc.mold.discovery_qa) {
+                peopleAnswers[qa.persona_id] = peopleAnswers[qa.persona_id] ?? [];
+                peopleAnswers[qa.persona_id].push({
+                  persona_id: qa.persona_id,
+                  question: qa.question,
+                  answer: qa.raw_answer,
+                });
+              }
+              setUsage({ notes: `dynamic discovery (${disc.questionsAsked} Qs)` });
+              return;
             }
+
+            worldView = await worldClient.view();
+
+            const personaIds = extractPersonaIds(worldView);
+            this.log("info", "order.view_personas", {
+              order_id: orderId,
+              persona_ids: personaIds,
+            });
+
+            const maxQuestionsForOrder = isHaldenOrder ? MAX_QUESTIONS_PER_PERSON : 1;
+            const rawTools = worldClient.listTools ? await worldClient.listTools() : [];
+
+            if (isHaldenOrder && worldClient.listTools && worldClient.callScenarioTool) {
+              policyDocs = await fetchWorldPolicyDocs(worldClient as HaldenWorldClient, rawTools, this.log);
+            }
+
+            const askedQuestions = new Set<string>();
+            const qaList: MoldQAEntry[] = [];
+
+            for (const personaId of personaIds) {
+              peopleAnswers[personaId] = [];
+              const normalizedPersona = personaId.trim().toLowerCase();
+              const roleQuestions =
+                PERSONA_DISCOVERY_QUESTIONS[normalizedPersona] ??
+                FALLBACK_DISCOVERY_QUESTIONS;
+
+              let askedForPersona = 0;
+              for (const question of roleQuestions) {
+                if (askedForPersona >= maxQuestionsForOrder) {
+                  break;
+                }
+                const normalizedQuestion = question.trim().toLowerCase();
+                if (askedQuestions.has(normalizedQuestion)) {
+                  continue;
+                }
+                askedQuestions.add(normalizedQuestion);
+                askedForPersona += 1;
+
+                try {
+                  const ans = await worldClient.askPerson(personaId, question);
+                  peopleAnswers[personaId].push(ans);
+                  qaList.push({
+                    persona_id: personaId,
+                    question,
+                    answer_text: extractAnswerText(ans.answer),
+                    raw_answer: ans.answer,
+                  });
+                } catch (err) {
+                  const errorMessage = err instanceof Error ? err.message : String(err);
+                  this.log("error", "order.ask_person_failed", {
+                    order_id: orderId,
+                    persona_id: personaId,
+                    question,
+                    error: errorMessage,
+                  });
+                  peopleAnswers[personaId].push({
+                    persona_id: personaId,
+                    question,
+                    error: errorMessage,
+                  });
+                }
+              }
+            }
+
+            const docsRecord: Record<string, string> = {};
+            for (const doc of policyDocs) {
+              const docId = String(doc.page_id ?? doc.id ?? `doc-${Object.keys(docsRecord).length + 1}`);
+              docsRecord[`policy:${docId}`] = extractAnswerText(doc);
+            }
+
+            moldSpec = synthesizeMold({
+              productId: order.product_id,
+              version: "1.0.0",
+              orderId: order.order_id,
+              runId,
+              clientName,
+              requestText,
+              viewResult: worldView,
+              tools: classifyWorldTools(rawTools),
+              personas: extractPersonasFromView(worldView),
+              policyDocs: docsRecord,
+              qa: qaList,
+            });
+            setUsage({ notes: `asked ${qaList.length} Qs, read ${policyDocs.length} docs` });
+          } else {
+            this.log("warn", "order.worker_no_world_config", { order_id: orderId });
+            moldSpec = synthesizeMold({
+              productId: order.product_id,
+              version: "1.0.0",
+              orderId: order.order_id,
+              runId,
+              clientName,
+              requestText,
+              viewResult: null,
+              tools: [],
+              personas: [],
+              policyDocs: {},
+              qa: [],
+            });
+            setUsage({ notes: "no world config; synthesized baseline Mold" });
           }
-        }
-      } else {
-        this.log("warn", "order.worker_no_world_config", { order_id: orderId });
-      }
+        },
+      );
 
       this.store.updateOrderStatusByKey(idempotencyKey, "building", "writing_mold");
       this.log("info", "order.worker_stage", { order_id: orderId, state: "building" });
 
-      const mold = {
-        order_id: order.order_id,
-        product_id: order.product_id,
-        version: "1.0.0",
-        discovered_at: new Date().toISOString(),
-        world_view: worldView,
-        policy_docs: policyDocs,
-        people: peopleAnswers,
-      };
+      let issueId: number | undefined;
+      await this.ledger.runStage(
+        {
+          run_id: runId,
+          product_id: order.product_id,
+          release_version: "1.0.0",
+          stage: "plan",
+        },
+        async (setUsage) => {
+          this.store.saveMold(order.product_id, "1.0.0", moldSpec);
+          const moldFilePayload = {
+            ...moldSpec,
+            world_view: worldView,
+            policy_docs_raw: policyDocs,
+            people: peopleAnswers,
+          };
+          mkdirSync(dirname(this.moldPath), { recursive: true });
+          writeFileSync(this.moldPath, `${JSON.stringify(moldFilePayload, null, 2)}\n`, "utf8");
+          this.log("info", "order.mold_saved", {
+            order_id: orderId,
+            mold_path: this.moldPath,
+          });
+          try {
+            const issue = this.products.createIssue({
+              product_id: order.product_id,
+              run_id: runId,
+              title: `Build ${order.product_id} v1.0.0 (${order.order_id})`,
+              description: requestText || `Initial build for ${clientName}`,
+              source: "order",
+              client_name: clientName,
+            });
+            issueId = issue.id;
+            setUsage({ notes: `created issue #${issue.id}` });
+          } catch (err) {
+            setUsage({
+              notes: `mold saved; product repo skipped (${err instanceof Error ? err.message : String(err)})`,
+            });
+          }
+        },
+      );
 
-      mkdirSync(dirname(this.moldPath), { recursive: true });
-      writeFileSync(this.moldPath, `${JSON.stringify(mold, null, 2)}\n`, "utf8");
-      this.log("info", "order.mold_saved", {
-        order_id: orderId,
-        mold_path: this.moldPath,
-      });
+      let commitSha: string | null = null;
+      let repoUrl: string | undefined;
+      await this.ledger.runStage(
+        {
+          run_id: runId,
+          product_id: order.product_id,
+          release_version: "1.0.0",
+          stage: "implement",
+        },
+        async (setUsage) => {
+          try {
+            const commit = await this.products.commitAndPublishVersion({
+              productId: order.product_id,
+              clientName,
+              runId,
+              orderId: order.order_id,
+              version: "1.0.0",
+              kind: "new_product",
+              summary: requestText || `Initial release for ${clientName}`,
+              mold: moldSpec,
+              specMarkdown: renderMoldMarkdown(moldSpec),
+              issueId,
+              onWarning: (msg) =>
+                this.log("warn", "order.github_publish_warn", {
+                  order_id: orderId,
+                  warning: msg,
+                }),
+            });
+            commitSha = commit.commitSha;
+            repoUrl = commit.repoUrl;
+            setUsage({
+              commit_sha: commit.commitSha,
+              notes: `committed ${commit.commitSha.slice(0, 10)} (issue #${commit.issueId}${commit.pushedToGitHub ? `, pushed ${commit.repoUrl}` : ""})`,
+            });
+          } catch (err) {
+            setUsage({
+              notes: `product commit skipped (${err instanceof Error ? err.message : String(err)})`,
+            });
+          }
+        },
+      );
 
       this.store.updateOrderStatusByKey(idempotencyKey, "testing", "verifying_mold");
       this.log("info", "order.worker_stage", { order_id: orderId, state: "testing" });
 
+      await this.ledger.runStage(
+        {
+          run_id: runId,
+          product_id: order.product_id,
+          release_version: "1.0.0",
+          stage: "evaluate",
+        },
+        async (setUsage) => {
+          const gate = this.examiner.evaluateRelease({
+            mold: moldSpec,
+            evaluator: this.candidateEvaluator,
+          });
+          setUsage({
+            commit_sha: commitSha,
+            notes: `holdout ${gate.passed_checks}/${gate.total_checks}, mutants ${gate.mutation.killed}/${gate.mutation.total}`,
+          });
+          if (!gate.passed) {
+            this.store.createIssue({
+              product_id: order.product_id,
+              run_id: runId,
+              title: `Release gate blocked v1.0.0 (${order.order_id})`,
+              description: JSON.stringify({
+                failures: gate.failures,
+                mutation: gate.mutation,
+              }).slice(0, 1000),
+              source: "gate",
+              status: "open",
+              commit_sha: commitSha,
+            });
+            throw new Error(
+              `Release gate failed: ${gate.failures.length} check(s) failed, mutation score=${gate.mutation.score}`,
+            );
+          }
+        },
+      );
+
       this.store.updateOrderStatusByKey(idempotencyKey, "deploying", "mark_build_complete");
       this.log("info", "order.worker_stage", { order_id: orderId, state: "deploying" });
 
-      if (worldClient) {
-        await worldClient.markBuildComplete(order.order_id, {
-          version: "1.0.0",
+      await this.ledger.runStage(
+        {
+          run_id: runId,
           product_id: order.product_id,
-        });
-      }
+          release_version: "1.0.0",
+          stage: "deploy",
+        },
+        async (setUsage) => {
+          const deployed = await this.deployer.deployVersion({
+            productId: order.product_id,
+            version: "1.0.0",
+            mold: moldSpec,
+            repoUrl,
+            commitSha: commitSha ?? undefined,
+          });
+          await this.router.promoteVersion(order.product_id, "1.0.0", HALDEN_V1_POLICY_CONFIG);
+          await this.deployer.activateVersion(order.product_id, "1.0.0");
 
-      await this.router.promoteVersion(order.product_id, "1.0.0", HALDEN_V1_POLICY_CONFIG);
+          if (worldClient) {
+            const releasePayload: ReleaseInfo = {
+              version: "1.0.0",
+              product_id: order.product_id,
+              image_digest: deployed.imageDigest,
+            };
+            if (commitSha) {
+              releasePayload.commit_sha = commitSha;
+            }
+            if (repoUrl) {
+              releasePayload.repo_url = repoUrl;
+            }
+            if (deployed.publicHealthUrl) {
+              releasePayload.endpoints = { health: deployed.publicHealthUrl };
+            }
+            if (deployed.publicWebhookUrl) {
+              releasePayload.webhook_url = deployed.publicWebhookUrl;
+            }
+            await worldClient.markBuildComplete(order.order_id, releasePayload);
+          }
+
+          setUsage({
+            commit_sha: commitSha,
+            notes: `deployed v1.0.0 on ${deployed.healthUrl} (${deployed.imageDigest.slice(0, 19)})`,
+          });
+        },
+      );
 
       if (hasWorldConfig && !this.hasCustomWorldFactory) {
-        void prewarmRunWorldClient(order.run_id ?? "no-run", order.world, this.log).catch(
+        void prewarmRunWorldClient(runId, order.world, this.log).catch(
           (err) => {
             this.log("warn", "order.prewarm_world_failed", {
               order_id: orderId,
@@ -787,6 +1182,7 @@ export class ContractHandlers {
         order_id: orderId,
         kind: order.kind,
         release: "1.0.0",
+        commit_sha: commitSha,
       });
     } catch (err) {
       this.store.updateOrderStatusByKey(idempotencyKey, "failed", "worker_error");
@@ -796,7 +1192,7 @@ export class ContractHandlers {
       });
     } finally {
       if (worldClient) {
-        await worldClient.close();
+        await (worldClient as WorldClientLike).close();
       }
     }
   }
@@ -806,9 +1202,18 @@ export class ContractHandlers {
     order: OrderRecord,
   ): Promise<void> {
     const orderId = order.order_id;
+    const runId = order.run_id ?? "no-run";
+    const clientName =
+      typeof order.world.client_name === "string" && order.world.client_name.trim()
+        ? order.world.client_name.trim()
+        : order.product_id;
     let worldClient: WorldClientLike | null = null;
 
     try {
+      this.guardrails.assertAllowed(runId, {
+        mcpUrl: isValidHttpUrl(order.world.mcp_url) ? order.world.mcp_url : undefined,
+      });
+
       this.store.updateOrderStatusByKey(idempotencyKey, "discovering", "change_discovery");
       this.log("info", "order.worker_stage", { order_id: orderId, state: "discovering" });
 
@@ -825,9 +1230,47 @@ export class ContractHandlers {
           typeof order.world.app_token === "string" ||
           typeof order.world.token === "string");
 
-      if (hasWorldConfig) {
-        worldClient = this.worldClientFactory(order.world, this.log);
-      }
+      let v2Mold!: MoldSpec;
+
+      await this.ledger.runStage(
+        {
+          run_id: runId,
+          product_id: order.product_id,
+          release_version: "2.0.0",
+          stage: "discover",
+        },
+        async (setUsage) => {
+          if (hasWorldConfig) {
+            worldClient = this.worldClientFactory(order.world, this.log);
+          }
+
+          const prevMold = this.store.getMold<MoldSpec>(order.product_id);
+          if (prevMold) {
+            v2Mold = applyChangeOrderToMold({
+              previous: prevMold,
+              newVersion: "2.0.0",
+              orderId: order.order_id,
+              runId,
+              requestText,
+            });
+          } else {
+            v2Mold = synthesizeMold({
+              productId: order.product_id,
+              version: "2.0.0",
+              orderId: order.order_id,
+              runId,
+              clientName,
+              requestText,
+              viewResult: null,
+              tools: [],
+              personas: [],
+              policyDocs: {},
+              qa: [],
+            });
+          }
+          setUsage({ notes: `parsed change order ${order.order_id}` });
+        },
+      );
 
       this.store.updateOrderStatusByKey(idempotencyKey, "building", "staging_v2_policy");
       this.log("info", "order.worker_stage", { order_id: orderId, state: "building" });
@@ -835,32 +1278,132 @@ export class ContractHandlers {
       const currentRelease = this.router.getActiveRelease(order.product_id);
       const overrides = parseV2PolicyOverrides(requestText);
       const v2Config = mergePolicyConfig(currentRelease.policyConfig, overrides);
-      this.router.stageVersion(order.product_id, "2.0.0", v2Config);
+
+      let commitSha: string | null = null;
+      let repoUrl: string | undefined;
+      await this.ledger.runStage(
+        {
+          run_id: runId,
+          product_id: order.product_id,
+          release_version: "2.0.0",
+          stage: "implement",
+        },
+        async (setUsage) => {
+          this.router.stageVersion(order.product_id, "2.0.0", v2Config);
+          this.store.saveMold(order.product_id, "2.0.0", v2Mold);
+          try {
+            const commit = await this.products.commitAndPublishVersion({
+              productId: order.product_id,
+              clientName,
+              runId,
+              orderId: order.order_id,
+              version: "2.0.0",
+              kind: "change",
+              summary: requestText || `Change order ${order.order_id}`,
+              mold: v2Mold,
+              specMarkdown: renderMoldMarkdown(v2Mold),
+              onWarning: (msg) =>
+                this.log("warn", "order.github_publish_warn", {
+                  order_id: orderId,
+                  warning: msg,
+                }),
+            });
+            commitSha = commit.commitSha;
+            repoUrl = commit.repoUrl;
+            setUsage({
+              commit_sha: commit.commitSha,
+              notes: `staged v2 & committed ${commit.commitSha.slice(0, 10)} (issue #${commit.issueId}${commit.pushedToGitHub ? `, pushed ${commit.repoUrl}` : ""})`,
+            });
+          } catch (err) {
+            setUsage({
+              notes: `staged v2; product commit skipped (${err instanceof Error ? err.message : String(err)})`,
+            });
+          }
+        },
+      );
 
       this.store.updateOrderStatusByKey(idempotencyKey, "testing", "verifying_v2_policy");
       this.log("info", "order.worker_stage", { order_id: orderId, state: "testing" });
 
-      const ready = this.router.verifyReadiness(
-        order.product_id,
-        "2.0.0",
-        v2Config,
-        virtualNow,
+      await this.ledger.runStage(
+        {
+          run_id: runId,
+          product_id: order.product_id,
+          release_version: "2.0.0",
+          stage: "evaluate",
+        },
+        async (setUsage) => {
+          const ready = this.router.verifyReadiness(
+            order.product_id,
+            "2.0.0",
+            v2Config,
+            virtualNow,
+          );
+          if (!ready) {
+            throw new Error("v2 policy self-check failed");
+          }
+
+          const gate = this.examiner.evaluateRelease({
+            mold: v2Mold,
+            evaluator: this.candidateEvaluator,
+          });
+          setUsage({
+            commit_sha: commitSha,
+            notes: `holdout ${gate.passed_checks}/${gate.total_checks}, mutants ${gate.mutation.killed}/${gate.mutation.total}`,
+          });
+          if (!gate.passed) {
+            this.store.createIssue({
+              product_id: order.product_id,
+              run_id: runId,
+              title: `Release gate blocked v2.0.0 (${order.order_id})`,
+              description: JSON.stringify({
+                failures: gate.failures,
+                mutation: gate.mutation,
+              }).slice(0, 1000),
+              source: "gate",
+              status: "open",
+              commit_sha: commitSha,
+            });
+            throw new Error(
+              `Release gate failed: ${gate.failures.length} check(s) failed, mutation score=${gate.mutation.score}`,
+            );
+          }
+        },
       );
-      if (!ready) {
-        throw new Error("v2 policy self-check failed");
-      }
 
       this.store.updateOrderStatusByKey(idempotencyKey, "deploying", "promoting_v2");
       this.log("info", "order.worker_stage", { order_id: orderId, state: "deploying" });
 
-      await this.router.promoteVersion(order.product_id, "2.0.0", v2Config);
+      await this.ledger.runStage(
+        {
+          run_id: runId,
+          product_id: order.product_id,
+          release_version: "2.0.0",
+          stage: "deploy",
+        },
+        async (setUsage) => {
+          const deployed = await this.deployer.deployVersion({
+            productId: order.product_id,
+            version: "2.0.0",
+            mold: v2Mold,
+            repoUrl,
+            commitSha: commitSha ?? undefined,
+          });
+          await this.router.promoteVersion(order.product_id, "2.0.0", v2Config);
+          await this.deployer.activateVersion(order.product_id, "2.0.0");
 
-      if (worldClient?.reportChangeLive) {
-        await worldClient.reportChangeLive(order.order_id, "2.0.0");
-      }
+          if (worldClient?.reportChangeLive) {
+            await worldClient.reportChangeLive(order.order_id, "2.0.0");
+          }
+          setUsage({
+            commit_sha: commitSha,
+            notes: `deployed & promoted v2.0.0 on ${deployed.healthUrl}`,
+          });
+        },
+      );
 
       if (hasWorldConfig && !this.hasCustomWorldFactory) {
-        void prewarmRunWorldClient(order.run_id ?? "no-run", order.world, this.log).catch(
+        void prewarmRunWorldClient(runId, order.world, this.log).catch(
           (err) => {
             this.log("warn", "order.prewarm_world_failed", {
               order_id: orderId,
@@ -875,6 +1418,7 @@ export class ContractHandlers {
         order_id: orderId,
         kind: order.kind,
         release: "2.0.0",
+        commit_sha: commitSha,
       });
     } catch (err) {
       this.store.updateOrderStatusByKey(idempotencyKey, "failed", "worker_error");
@@ -884,7 +1428,7 @@ export class ContractHandlers {
       });
     } finally {
       if (worldClient) {
-        await worldClient.close();
+        await (worldClient as WorldClientLike).close();
       }
     }
   }
