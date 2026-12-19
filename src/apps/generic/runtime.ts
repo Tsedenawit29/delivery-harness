@@ -320,32 +320,50 @@ async function callLlmActionPlanner(params: {
       promptTokens = json.usageMetadata?.promptTokenCount ?? 0;
       completionTokens = json.usageMetadata?.candidatesTokenCount ?? 0;
     } else {
-      const baseUrl =
+      const normalizedBase = (
         explicitBaseUrl ||
-        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
-      const res = await fetch(baseUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          temperature: 0,
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-        }),
+        "https://generativelanguage.googleapis.com/v1beta/openai"
+      ).replace(/\/+$/, "");
+      const endpoint = normalizedBase.endsWith("/chat/completions")
+        ? normalizedBase
+        : `${normalizedBase}/chat/completions`;
+      const reqBody = JSON.stringify({
+        model,
+        temperature: 0,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
       });
 
-      if (!res.ok) {
-        const body = await res.text().catch(() => "");
+      let res: Response | null = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        res = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+            "HTTP-Referer": "https://github.com/verified-delivery-harness",
+            "X-Title": "verified-delivery-harness",
+          },
+          body: reqBody,
+        });
+        if (res.ok || (res.status !== 429 && res.status !== 503)) {
+          break;
+        }
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        }
+      }
+
+      if (!res || !res.ok) {
+        const body = res ? await res.text().catch(() => "") : "";
         params.log?.("warn", "generic.llm_planner_error", {
           provider: "openai-compat",
+          endpoint,
           model,
-          status: res.status,
+          status: res?.status ?? 0,
           error: body.slice(0, 300),
         });
         return null;

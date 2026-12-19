@@ -504,11 +504,16 @@ export class WorldClient {
   async reportChangeLive<T = unknown>(
     orderId: string,
     version: string,
+    commitSha?: string,
   ): Promise<T> {
-    return this.callScenarioTool<T>("report_change_live", {
+    const args: Record<string, unknown> = {
       order_id: orderId,
       version,
-    });
+    };
+    if (typeof commitSha === "string" && /^[0-9a-f]{7,64}$/.test(commitSha)) {
+      args.commit_sha = commitSha;
+    }
+    return this.callScenarioTool<T>("report_change_live", args);
   }
 
   async practiceReset<T = unknown>(args: Record<string, unknown> = {}): Promise<T> {

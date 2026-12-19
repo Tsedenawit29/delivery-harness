@@ -774,6 +774,163 @@ export function synthesizeMold(params: {
  *    deduplicating questions and stopping early if a persona repeats answers.
  * 4. Synthesizes a strongly-typed `MoldSpec` with explicit `defaults_assumed`.
  */
+async function generateLlmFollowUpQuestions(params: {
+  clientName: string;
+  requestText: string;
+  personas: MoldPersona[];
+  policyDocs: Record<string, string>;
+  qaSoFar: MoldQAEntry[];
+  maxQuestions: number;
+  log?: LoggerFn;
+}): Promise<{
+  questions: Array<{ persona_id: string; question: string }>;
+  promptTokens: number;
+  completionTokens: number;
+  costUsd: number;
+} | null> {
+  const apiKey = process.env.LLM_API_KEY?.trim();
+  const model = process.env.LLM_MODEL?.trim();
+  if (
+    !apiKey ||
+    apiKey === "replace_me" ||
+    !model ||
+    model === "replace_me" ||
+    params.personas.length === 0 ||
+    params.maxQuestions <= 0
+  ) {
+    return null;
+  }
+
+  const validPersonaIds = new Set(params.personas.map((p) => p.id));
+  const systemPrompt = [
+    "You are an expert requirements-discovery analyst interviewing client stakeholders before building an automated business app.",
+    "Given the brief, policy documents, personas (with roles), and Q&A collected so far, identify the MOST IMPORTANT unasked hidden requirements (exact numeric thresholds, fees, time windows, exceptions, approval rules, escalations, missing-data rules, scheduled jobs, or error/idempotency rules).",
+    `Return ONLY valid JSON: { "questions": [{ "persona_id": string, "question": string }] } with at most ${params.maxQuestions} high-signal, non-duplicate questions (each <= 420 chars) addressed ONLY to valid persona_ids.`,
+  ].join("\n");
+
+  const userPrompt = JSON.stringify(
+    {
+      client_name: params.clientName,
+      request_text: params.requestText,
+      personas: params.personas.map((p) => ({
+        id: p.id,
+        display_name: p.display_name,
+        role: p.role,
+      })),
+      policy_docs: Object.fromEntries(
+        Object.entries(params.policyDocs).map(([k, v]) => [k, v.slice(0, 1200)]),
+      ),
+      qa_so_far: params.qaSoFar.map((q) => ({
+        persona_id: q.persona_id,
+        question: q.question,
+        answer: q.answer_text.slice(0, 400),
+      })),
+    },
+    null,
+    2,
+  );
+
+  try {
+    const explicitBaseUrl = process.env.LLM_BASE_URL?.trim();
+    const useNativeGemini =
+      !explicitBaseUrl && (model.startsWith("gemini") || apiKey.startsWith("AIza"));
+
+    let rawContent: string | undefined;
+    let promptTokens = 0;
+    let completionTokens = 0;
+
+    if (useNativeGemini) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: "application/json",
+          },
+        }),
+      });
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+      };
+      rawContent = json.candidates?.[0]?.content?.parts?.[0]?.text;
+      promptTokens = json.usageMetadata?.promptTokenCount ?? 0;
+      completionTokens = json.usageMetadata?.candidatesTokenCount ?? 0;
+    } else {
+      const normalizedBase = (
+        explicitBaseUrl ||
+        "https://generativelanguage.googleapis.com/v1beta/openai"
+      ).replace(/\/+$/, "");
+      const endpoint = normalizedBase.endsWith("/chat/completions")
+        ? normalizedBase
+        : `${normalizedBase}/chat/completions`;
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+          "HTTP-Referer": "https://github.com/verified-delivery-harness",
+          "X-Title": "verified-delivery-harness",
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.1,
+          response_format: { type: "json_object" },
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+        }),
+      });
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      rawContent = json.choices?.[0]?.message?.content;
+      promptTokens = json.usage?.prompt_tokens ?? 0;
+      completionTokens = json.usage?.completion_tokens ?? 0;
+    }
+
+    if (!rawContent) return null;
+    const cleaned = rawContent
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+    const parsed = JSON.parse(cleaned) as {
+      questions?: Array<{ persona_id?: unknown; question?: unknown }>;
+    };
+    const questions = (parsed.questions ?? [])
+      .filter(
+        (q): q is { persona_id: string; question: string } =>
+          typeof q?.persona_id === "string" &&
+          validPersonaIds.has(q.persona_id) &&
+          typeof q?.question === "string" &&
+          q.question.trim().length > 5,
+      )
+      .slice(0, params.maxQuestions)
+      .map((q) => ({
+        persona_id: q.persona_id,
+        question: q.question.trim().slice(0, 450),
+      }));
+
+    const costUsd = Number(
+      (promptTokens * 0.0000003 + completionTokens * 0.0000025).toFixed(6),
+    );
+    return { questions, promptTokens, completionTokens, costUsd };
+  } catch (err) {
+    params.log?.("warn", "discovery.llm_followup_failed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
 export async function runGenericDiscovery(params: {
   client: DiscoveryWorldClientLike;
   productId: string;
@@ -786,8 +943,14 @@ export async function runGenericDiscovery(params: {
   isHalden?: boolean;
   maxQuestions?: number;
   maxQuestionsPerPersona?: number;
+  enableLlmFollowUps?: boolean;
   log?: LoggerFn;
-}): Promise<{ mold: MoldSpec; viewResult: unknown; questionsAsked: number }> {
+}): Promise<{
+  mold: MoldSpec;
+  viewResult: unknown;
+  questionsAsked: number;
+  llmUsage?: { promptTokens: number; completionTokens: number; costUsd: number };
+}> {
   const viewResult = await params.client.view();
   const rawTools = await params.client.listTools();
   const classifiedTools = classifyWorldTools(rawTools);
@@ -858,6 +1021,56 @@ export async function runGenericDiscovery(params: {
     }
   }
 
+  // Optional Round 2: LLM-generated targeted follow-up questions to uncover hidden Friday requirements
+  let llmUsage:
+    | { promptTokens: number; completionTokens: number; costUsd: number }
+    | undefined;
+  const remainingBudget = maxTotal - totalAsked;
+  if (
+    !params.isContractCheck &&
+    params.enableLlmFollowUps !== false &&
+    remainingBudget >= 2 &&
+    personas.length > 0
+  ) {
+    const followUps = await generateLlmFollowUpQuestions({
+      clientName: params.clientName,
+      requestText: params.requestText,
+      personas,
+      policyDocs,
+      qaSoFar: qa,
+      maxQuestions: Math.min(8, remainingBudget),
+      log: params.log,
+    });
+    if (followUps) {
+      llmUsage = {
+        promptTokens: followUps.promptTokens,
+        completionTokens: followUps.completionTokens,
+        costUsd: followUps.costUsd,
+      };
+      for (const fq of followUps.questions) {
+        if (totalAsked >= maxTotal) break;
+        const normQ = normalizeQuestion(fq.question);
+        if (!normQ || askedNormalized.has(normQ)) continue;
+        askedNormalized.add(normQ);
+        try {
+          const res = await params.client.askPerson(fq.persona_id, fq.question);
+          qa.push({
+            persona_id: fq.persona_id,
+            question: fq.question,
+            answer_text: extractAnswerText(res.answer),
+            raw_answer: res.answer,
+          });
+          totalAsked += 1;
+        } catch (err) {
+          params.log?.("warn", "discovery.llm_followup_ask_failed", {
+            persona_id: fq.persona_id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+  }
+
   const mold = synthesizeMold({
     productId: params.productId,
     version: params.version,
@@ -872,7 +1085,7 @@ export async function runGenericDiscovery(params: {
     qa,
   });
 
-  return { mold, viewResult, questionsAsked: totalAsked };
+  return { mold, viewResult, questionsAsked: totalAsked, llmUsage };
 }
 
 /**

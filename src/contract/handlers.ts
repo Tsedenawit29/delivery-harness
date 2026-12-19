@@ -885,7 +885,12 @@ export class ContractHandlers {
                   answer: qa.raw_answer,
                 });
               }
-              setUsage({ notes: `dynamic discovery (${disc.questionsAsked} Qs)` });
+              setUsage({
+                prompt_tokens: disc.llmUsage?.promptTokens ?? 0,
+                completion_tokens: disc.llmUsage?.completionTokens ?? 0,
+                cost_usd: disc.llmUsage?.costUsd ?? 0,
+                notes: `dynamic discovery (${disc.questionsAsked} Qs)`,
+              });
               return;
             }
 
@@ -1245,6 +1250,43 @@ export class ContractHandlers {
           }
 
           const prevMold = this.store.getMold<MoldSpec>(order.product_id);
+          const additionalQa: MoldQAEntry[] = [];
+          const isHaldenChange =
+            /halden/i.test(clientName) ||
+            /halden/i.test(order.product_id) ||
+            /^halden-/i.test(order.order_id);
+
+          // For Friday unknown clients, if the change text explicitly mentions a stakeholder, ask them 1 clarifying Q
+          if (!isHaldenChange && worldClient && prevMold && prevMold.personas.length > 0 && requestText) {
+            const mentioned = prevMold.personas.filter((p) => {
+              const firstName = (p.display_name ?? p.id).split(/[\s·]/)[0]?.toLowerCase() ?? "";
+              return (
+                new RegExp(`\\b${p.id}\\b`, "i").test(requestText) ||
+                (firstName.length >= 3 && new RegExp(`\\b${firstName}\\b`, "i").test(requestText))
+              );
+            });
+            for (const persona of mentioned.slice(0, 2)) {
+              try {
+                const ans = await worldClient.askPerson(
+                  persona.id,
+                  `Regarding the new change order ("${requestText.slice(0, 220)}"), what exact rule, threshold, exception, or status changes must we apply?`,
+                );
+                additionalQa.push({
+                  persona_id: persona.id,
+                  question: ans.question,
+                  answer_text: extractAnswerText(ans.answer),
+                  raw_answer: ans.answer,
+                });
+              } catch (err) {
+                this.log("warn", "order.change_ask_person_failed", {
+                  order_id: orderId,
+                  persona_id: persona.id,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+          }
+
           if (prevMold) {
             v2Mold = applyChangeOrderToMold({
               previous: prevMold,
@@ -1252,6 +1294,7 @@ export class ContractHandlers {
               orderId: order.order_id,
               runId,
               requestText,
+              additionalQa,
             });
           } else {
             v2Mold = synthesizeMold({
@@ -1265,10 +1308,12 @@ export class ContractHandlers {
               tools: [],
               personas: [],
               policyDocs: {},
-              qa: [],
+              qa: additionalQa,
             });
           }
-          setUsage({ notes: `parsed change order ${order.order_id}` });
+          setUsage({
+            notes: `parsed change order ${order.order_id}${additionalQa.length > 0 ? ` (+${additionalQa.length} stakeholder Qs)` : ""}`,
+          });
         },
       );
 
