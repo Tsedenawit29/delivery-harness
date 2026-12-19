@@ -2,10 +2,11 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { ContractHandlers, type LoggerFn } from "../contract/handlers.js";
 
 export const MAX_REPLY_BYTES = 64 * 1024; // 64 KiB
-const DEFAULT_WAIT_S = 20;
+const DEFAULT_WAIT_S = 10;
 const INITIAL_BACKOFF_MS = 1_000;
-const MAX_BACKOFF_MS = 30_000;
+const MAX_BACKOFF_MS = 15_000;
 const DEFAULT_MAX_CONCURRENT_DELIVERIES = 12;
+const DEFAULT_INBOX_POLLERS = 3;
 
 function isTransientRelayError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -337,6 +338,7 @@ export class RelayClient {
   private abortController: AbortController | null = null;
   private replySchema: JsonSchema | undefined = undefined;
   private readonly inFlightReplies = new Set<Promise<void>>();
+  private readonly seenMessageIds = new Set<string>();
   private readonly deliverLimiter: ConcurrencyLimiter;
 
   constructor(config: RelayClientConfig, handlers: ContractHandlers) {
@@ -489,10 +491,120 @@ export class RelayClient {
     this.abortController?.abort();
   }
 
+  private dispatchInboxItem(item: RelayInboxItem, raw: unknown): void {
+    if (this.seenMessageIds.has(item.message_id)) {
+      return;
+    }
+    this.seenMessageIds.add(item.message_id);
+    if (this.seenMessageIds.size > 4000) {
+      const oldest = this.seenMessageIds.values().next().value;
+      if (oldest) this.seenMessageIds.delete(oldest);
+    }
+
+    this.log("info", "relay.inbox_item", {
+      raw,
+      parsed_item: item,
+    });
+
+    const task = this.handleAndReply(item)
+      .catch((err) => {
+        this.log("error", "relay.reply_unhandled", {
+          message_id: item.message_id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      })
+      .finally(() => {
+        this.inFlightReplies.delete(task);
+      });
+    this.inFlightReplies.add(task);
+  }
+
+  private async runExtraPoller(pollerIndex: number, signal: AbortSignal): Promise<void> {
+    let localClient: Client | null = null;
+    let localTransport: StreamableHTTPClientTransport | null = null;
+    let backoffMs = INITIAL_BACKOFF_MS;
+    const pollTimeoutMs = (this.waitSeconds + 6) * 1_000;
+
+    const closeLocal = async () => {
+      const t = localTransport;
+      localTransport = null;
+      localClient = null;
+      if (t) {
+        try {
+          await t.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    while (!signal.aborted) {
+      try {
+        if (!localClient) {
+          const session = await this.createRelaySession(`inbox-${pollerIndex}`);
+          localClient = session.client;
+          localTransport = session.transport;
+        }
+
+        const nextRaw = await localClient.callTool(
+          {
+            name: "endpoint_inbox_next",
+            arguments: { wait_s: this.waitSeconds },
+          },
+          { timeout: pollTimeoutMs },
+        );
+
+        backoffMs = INITIAL_BACKOFF_MS;
+        const item = extractInboxItem(nextRaw);
+        if (!item) {
+          continue;
+        }
+        this.dispatchInboxItem(item, nextRaw);
+      } catch (err) {
+        if (signal.aborted) {
+          break;
+        }
+        this.log("warn", "relay.poller_error", {
+          poller: pollerIndex,
+          error: err instanceof Error ? err.message : String(err),
+          backoff_ms: backoffMs,
+        });
+        await closeLocal();
+        await sleep(backoffMs, signal);
+        backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
+      }
+    }
+
+    await closeLocal();
+  }
+
   async runLoop(): Promise<void> {
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
     let backoffMs = INITIAL_BACKOFF_MS;
+    const pollTimeoutMs = (this.waitSeconds + 6) * 1_000;
+
+    // Ensure primary connection is up before spawning auxiliary wave-draining pollers
+    while (!signal.aborted && !this.client) {
+      try {
+        await this.connect();
+        backoffMs = INITIAL_BACKOFF_MS;
+      } catch (err) {
+        if (signal.aborted) break;
+        this.log("error", "relay.loop_error", {
+          error: err instanceof Error ? err.message : String(err),
+          backoff_ms: backoffMs,
+        });
+        await this.disconnectInbox();
+        await sleep(backoffMs, signal);
+        backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
+      }
+    }
+
+    const extraPollers: Array<Promise<void>> = [];
+    for (let i = 1; i < DEFAULT_INBOX_POLLERS; i += 1) {
+      extraPollers.push(this.runExtraPoller(i, signal));
+    }
 
     while (!signal.aborted) {
       try {
@@ -500,10 +612,13 @@ export class RelayClient {
           await this.connect();
         }
 
-        const nextRaw = await this.client!.callTool({
-          name: "endpoint_inbox_next",
-          arguments: { wait_s: this.waitSeconds },
-        });
+        const nextRaw = await this.client!.callTool(
+          {
+            name: "endpoint_inbox_next",
+            arguments: { wait_s: this.waitSeconds },
+          },
+          { timeout: pollTimeoutMs },
+        );
 
         backoffMs = INITIAL_BACKOFF_MS;
 
@@ -512,24 +627,7 @@ export class RelayClient {
           continue;
         }
 
-        this.log("info", "relay.inbox_item", {
-          raw: nextRaw,
-          parsed_item: item,
-        });
-
-        // Dispatch ack + handle + reply concurrently on the dedicated reply session so
-        // endpoint_inbox_next resumes immediately and never stalls behind ack/reply I/O.
-        const task = this.handleAndReply(item)
-          .catch((err) => {
-            this.log("error", "relay.reply_unhandled", {
-              message_id: item.message_id,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          })
-          .finally(() => {
-            this.inFlightReplies.delete(task);
-          });
-        this.inFlightReplies.add(task);
+        this.dispatchInboxItem(item, nextRaw);
       } catch (err) {
         if (signal.aborted) {
           break;
@@ -547,6 +645,7 @@ export class RelayClient {
       }
     }
 
+    await Promise.allSettled(extraPollers);
     if (this.inFlightReplies.size > 0) {
       await Promise.allSettled([...this.inFlightReplies]);
     }
@@ -598,21 +697,24 @@ export class RelayClient {
           case "order_status":
             return this.handlers.orderStatus(args);
           case "deliver": {
+            const runId = typeof item.run_id === "string" ? item.run_id : undefined;
+            // Cache-first fast path: redeliveries (e.g. again-LK-*) return in <1ms without
+            // entering the concurrency queue or checking deadlines!
+            const cached = this.handlers.tryGetCachedDelivery(args, runId);
+            if (cached !== undefined) {
+              return cached;
+            }
             const deadlineMs =
               typeof item.deadline_ms === "number" && Number.isFinite(item.deadline_ms)
                 ? item.deadline_ms
                 : undefined;
             return await this.deliverLimiter.run(() => {
-              if (deadlineMs && Date.now() > deadlineMs - 2_000) {
+              if (deadlineMs && Date.now() > deadlineMs) {
                 throw new Error(
                   `Skipped delivery ${item.message_id}: deadline already expired while queued`,
                 );
               }
-              return this.handlers.deliver(
-                args,
-                typeof item.run_id === "string" ? item.run_id : undefined,
-                deadlineMs,
-              );
+              return this.handlers.deliver(args, runId, deadlineMs);
             });
           }
           case "webhook":

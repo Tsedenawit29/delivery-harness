@@ -482,6 +482,54 @@ export class ContractHandlers {
   }
 
   /**
+   * Fast-path SQLite cache check for duplicate/re-delivered requests (`again-*` or same `request_id`).
+   * Runs in <1ms without entering the delivery concurrency queue or hitting the World MCP server.
+   */
+  tryGetCachedDelivery(rawInput: unknown, relayRunId?: string): DeliverResponse | undefined {
+    try {
+      const input = DeliverInputSchema.parse(rawInput);
+      const runId = input.run_id ?? relayRunId ?? "no-run";
+      const deliveryKey = `${runId}:${input.product_id ?? ""}:${input.request_id}`;
+      const exact = this.store.getDelivery(deliveryKey);
+      if (exact !== undefined) {
+        return exact as DeliverResponse;
+      }
+
+      const payloadObj: Record<string, unknown> =
+        input.payload && typeof input.payload === "object" && !Array.isArray(input.payload)
+          ? (input.payload as Record<string, unknown>)
+          : {};
+      const ticketId =
+        typeof input.ticket_id === "string"
+          ? input.ticket_id
+          : typeof payloadObj.ticket_id === "string"
+            ? payloadObj.ticket_id
+            : undefined;
+      const repeatOf =
+        typeof input.repeat_of === "string"
+          ? input.repeat_of
+          : typeof payloadObj.repeat_of === "string"
+            ? payloadObj.repeat_of
+            : undefined;
+      const lookupId = repeatOf ?? ticketId;
+      if (lookupId) {
+        const prev = this.store.getProcessedTicket(`${runId}:${lookupId}`);
+        if (prev !== undefined) {
+          const response: DeliverResponse = {
+            ...(prev as DeliverResponse),
+            request_id: input.request_id,
+          };
+          this.store.saveDelivery(deliveryKey, input.request_id, input.order_id ?? null, response);
+          return response;
+        }
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * Idempotent delivery handler: checks `${run_id ?? "no-run"}:${product_id}:${request_id}`
    * and `${run_id ?? "no-run"}:${ticket_id}`, otherwise routes to the real Halden Trail handler
    * via the Blue-Green router and caches the response.
