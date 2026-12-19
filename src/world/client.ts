@@ -293,6 +293,15 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const sharedToolsByUrl = new Map<
+  string,
+  Array<{ name: string; inputSchema?: unknown }>
+>();
+
+export function clearSharedWorldToolCache(): void {
+  sharedToolsByUrl.clear();
+}
+
 export class WorldClient {
   private readonly mcpUrl: string;
   private readonly token: string;
@@ -347,6 +356,13 @@ export class WorldClient {
 
       this.log("info", "world.connected", { mcp_url: this.mcpUrl });
 
+      const cacheKey = `${this.mcpUrl}:${this.token}`;
+      const cachedForUrl = sharedToolsByUrl.get(cacheKey);
+      if (cachedForUrl && cachedForUrl.length > 0) {
+        this.cachedTools = cachedForUrl;
+        return;
+      }
+
       const { tools } = await withTimeout(
         client.listTools(),
         WORLD_CONNECT_TIMEOUT_MS,
@@ -357,6 +373,9 @@ export class WorldClient {
         schemas[tool.name] = tool.inputSchema;
         return { name: tool.name, inputSchema: tool.inputSchema };
       });
+      if (!this.mcpUrl.includes("world.test")) {
+        sharedToolsByUrl.set(cacheKey, this.cachedTools);
+      }
       this.log("info", "world.tool_schemas", {
         tool_count: tools.length,
         tool_names: tools.map((t) => t.name),

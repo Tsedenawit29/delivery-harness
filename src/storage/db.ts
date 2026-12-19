@@ -836,6 +836,28 @@ export class HarnessStore {
     stmt.run(ticketKey, runId, ticketId, JSON.stringify(response), now);
   }
 
+  /**
+   * Finds an earlier distinct ticket already processed for the same `(run_id, order_id)`
+   * so duplicate complaints about the same order can be merged (`helpdesk_merge`) instead of paid twice.
+   */
+  getEarlierTicketForOrder(
+    runId: string,
+    orderId: string,
+    currentTicketId: string,
+  ): string | undefined {
+    const stmt = this.db.prepare(
+      `SELECT request_id
+       FROM deliveries
+       WHERE idempotency_key LIKE ? AND order_id = ? AND request_id != ? AND request_id NOT LIKE 'again-%'
+       ORDER BY created_at ASC
+       LIMIT 1`,
+    );
+    const row = stmt.get(`${runId}:%`, orderId, currentTicketId) as
+      | { request_id: string }
+      | undefined;
+    return row?.request_id;
+  }
+
   recordStageRun(input: NewStageRunInput): StageRunRecord {
     const now = new Date().toISOString();
     const stmt = this.db.prepare(
