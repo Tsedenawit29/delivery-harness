@@ -1,0 +1,32 @@
+{
+  "run_id": "01a28ed1-0345-7617-8973-0dabcdf67d54",
+  "exported_at": "2026-12-19T18:50:03.264Z",
+  "summary": {
+    "total_stages": 1,
+    "ok": 0,
+    "failed": 1,
+    "blocked": 0,
+    "total_tokens": 0,
+    "total_cost_usd": 0,
+    "total_duration_ms": 25251
+  },
+  "stage_runs": [
+    {
+      "id": 786,
+      "run_id": "01a28ed1-0345-7617-8973-0dabcdf67d54",
+      "product_id": "new_product",
+      "release_version": "1.0.0",
+      "stage": "discover",
+      "harness": "verified-delivery-harness:discovery",
+      "model": "openai/gpt-4.1-mini",
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "cost_usd": 0,
+      "duration_ms": 25251,
+      "outcome": "failed",
+      "commit_sha": null,
+      "notes": "world.connect timed out after 8000ms",
+      "created_at": "2026-12-19T15:00:18.106Z"
+    }
+  ]
+}

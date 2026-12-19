@@ -1,0 +1,77 @@
+{
+  "exported_at": "2026-12-19T18:50:03.271Z",
+  "runs": [
+    {
+      "run_id": "check-run_id",
+      "stages": 9,
+      "total_tokens": 0,
+      "total_cost_usd": 0,
+      "total_duration_ms": 153563,
+      "file": "ledger/check-run_id.json"
+    },
+    {
+      "run_id": "01a28d5f-6477-7018-8e5b-2e55c6cf0975",
+      "stages": 9,
+      "total_tokens": 0,
+      "total_cost_usd": 0,
+      "total_duration_ms": 22793,
+      "file": "ledger/01a28d5f-6477-7018-8e5b-2e55c6cf0975.json"
+    },
+    {
+      "run_id": "01a28d6a-0ed8-7699-b80c-efeb80b702dd",
+      "stages": 169,
+      "total_tokens": 890188,
+      "total_cost_usd": 0.340554,
+      "total_duration_ms": 48939,
+      "file": "ledger/01a28d6a-0ed8-7699-b80c-efeb80b702dd.json"
+    },
+    {
+      "run_id": "01a28dd3-1300-72ee-a121-0dc36308d33e",
+      "stages": 152,
+      "total_tokens": 269878,
+      "total_cost_usd": 0.118671,
+      "total_duration_ms": 149067,
+      "file": "ledger/01a28dd3-1300-72ee-a121-0dc36308d33e.json"
+    },
+    {
+      "run_id": "01a28e3b-8220-7218-b1cf-aa77e18c0e36",
+      "stages": 213,
+      "total_tokens": 449426,
+      "total_cost_usd": 0.206364,
+      "total_duration_ms": 74508,
+      "file": "ledger/01a28e3b-8220-7218-b1cf-aa77e18c0e36.json"
+    },
+    {
+      "run_id": "01a28e71-8f9b-7085-9063-b311a2b8bfac",
+      "stages": 233,
+      "total_tokens": 521522,
+      "total_cost_usd": 0.26457,
+      "total_duration_ms": 82963,
+      "file": "ledger/01a28e71-8f9b-7085-9063-b311a2b8bfac.json"
+    },
+    {
+      "run_id": "01a28ed1-0345-7617-8973-0dabcdf67d54",
+      "stages": 1,
+      "total_tokens": 0,
+      "total_cost_usd": 0,
+      "total_duration_ms": 25251,
+      "file": "ledger/01a28ed1-0345-7617-8973-0dabcdf67d54.json"
+    },
+    {
+      "run_id": "01a28f04-eb54-72c3-9c40-23b15ba20967",
+      "stages": 159,
+      "total_tokens": 354004,
+      "total_cost_usd": 0.182307,
+      "total_duration_ms": 297623,
+      "file": "ledger/01a28f04-eb54-72c3-9c40-23b15ba20967.json"
+    },
+    {
+      "run_id": "01a28f55-1f91-7447-b13f-0da658eadacd",
+      "stages": 292,
+      "total_tokens": 678921,
+      "total_cost_usd": 0.34174,
+      "total_duration_ms": 107540,
+      "file": "ledger/01a28f55-1f91-7447-b13f-0da658eadacd.json"
+    }
+  ]
+}

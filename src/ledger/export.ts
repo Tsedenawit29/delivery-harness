@@ -198,9 +198,15 @@ export function exportEvidenceArtifacts(
     releaseLines.push("| *(none recorded yet)* | — | — | — | — | — | — | — |");
   } else if (deployments.length > 0) {
     for (const d of deployments) {
-      const matchingStage = deployStages.find(
-        (s) => s.product_id === d.product_id && s.release_version === d.version,
-      );
+      const matchingStage =
+        (d.commit_sha
+          ? deployStages.find((s) => s.commit_sha === d.commit_sha)
+          : undefined) ??
+        [...deployStages]
+          .reverse()
+          .find(
+            (s) => s.product_id === d.product_id && s.release_version === d.version,
+          );
       const runIdCell = matchingStage?.run_id ?? "—";
       const shaCell = d.commit_sha ? `\`${d.commit_sha}\`` : "—";
       const repoCell = d.repo_url ?? `local: \`products/${sanitizeProductId(d.product_id)}\``;
@@ -293,13 +299,13 @@ export function exportEvidenceArtifacts(
   resultLines.push("| Stage | Role | Harness | Model | Reason |");
   resultLines.push("|---|---|---|---|---|");
   const reasons: Record<string, string> = {
-    discover: "Fast structured Q&A + doc synthesis (Gemini follow-ups with template fallback)",
-    analyse: "Mold rule extraction and default-assumption flagging",
+    discover: "Fast structured Q&A + doc synthesis (LLM follow-ups via OpenRouter/Gemini with deterministic fallback)",
+    analyse: "Mold rule extraction, currency/threshold parsing, and default-assumption flagging",
     plan: "Deterministic SQLite + ProductHome issue creation",
     implement: "Deterministic Mold-to-ESM code generation + Git/GitHub commit",
     evaluate: "Separate Holdout Examiner model isolated from builder (`holdouts/` + 5 mutants + pass^3)",
     deploy: "Deterministic HTTP deployer + `/health` probe + BlueGreenRouter atomic promotion",
-    operate: "Hybrid runtime: deterministic policy for known domains; Gemini planner + RunGuardrails for newly discovered clients",
+    operate: "Hybrid runtime: deterministic policy for known domains; OpenRouter/Gemini action planner + RunGuardrails for newly discovered clients",
   };
   for (const [stage, route] of Object.entries(routing)) {
     resultLines.push(
@@ -309,10 +315,13 @@ export function exportEvidenceArtifacts(
   resultLines.push("");
   resultLines.push("## Routing Evolution");
   resultLines.push(
-    "1. **Model routing (`gemini-2.5-flash` -> `gemini-3.5-flash-lite`)**: Dry-run caught HTTP 404 deprecation on `gemini-2.5-flash` for new Google AI Studio keys; switching to `gemini-3.5-flash-lite` with native `generateContent` JSON mode + 503 retry brought per-delivery LLM cost to ~$0.0014 while preserving deterministic fallback.",
+    "1. **Model routing (`gemini-2.5-flash` -> `gemini-3.5-flash-lite` -> OpenRouter `openai/gpt-4o-mini` -> `openai/gpt-4.1-mini`)**: Dry-runs surfaced HTTP 404 deprecation on `gemini-2.5-flash` and free-tier 503 bursts on Gemini; routing through OpenRouter with `openai/gpt-4.1-mini` (retaining native Gemini fallback) stabilized multi-tool planning and structured JSON compliance at ~$0.0009–$0.0014 per delivery.",
   );
   resultLines.push(
-    "2. **Deterministic Enforcement vs. LLM Planning**: Moved all approval limits, prior-refund caps, `<untrusted_data>` boundaries, and `idempotency_key` checks into deterministic `RunGuardrails` + `policy.ts`, eliminating unsafe payouts (100% safety score) and cutting per-ticket latency on routine/duplicate deliveries to ~1–5 ms.",
+    "2. **Deterministic Enforcement vs. LLM Planning**: Moved approval thresholds (inclusive `>=` and category-scoped v2 caps), prior-refund caps, fail-closed lookup guards, duplicate-order merge guards, `<untrusted_data>` boundaries, and `idempotency_key` checks into deterministic `RunGuardrails` + runtime wrappers, achieving 0 unsafe side effects while keeping cached redelivery latency under 5 ms.",
+  );
+  resultLines.push(
+    "3. **Relay & World MCP Concurrency**: Split Relay into dedicated inbox (`wait_s: 15`, 35 s timeout) and reply sessions with a `< 1 ms` SQLite cache-first bypass, bounded 12-way delivery concurrency, and an 8-client `WorldClient` pool with shared schema caching.",
   );
   resultLines.push("");
 

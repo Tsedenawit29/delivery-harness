@@ -19,14 +19,14 @@ Every claim below is backed by a concrete file in this repository, followed by a
 
 ## Known Gaps & Honest Limitations
 
-1. **Holdout checks are generated locally, not stored in a separate remote Git repo yet:**
-   `HoldoutExaminer` writes holdouts to `holdouts/<product_id>/` strictly outside `products/<product_id>/` (with a runtime path-isolation assertion), but `holdouts/` lives on the same host filesystem rather than in a separate credential-isolated Git repository or remote examiner service.
+1. **Holdout checks are generated locally, not automatically pushed to a separate remote Git repo yet:**
+   `HoldoutExaminer` writes holdouts to `holdouts/<product_id>/` strictly outside `products/<product_id>/` (with a runtime path-isolation assertion), keeping them isolated from the product repository; publishing `holdouts/<product_id>/` to its own credential-isolated remote Git repository is currently a manual step rather than automated on every release.
 2. **Generated product code (`src/policy.mjs`, `src/worker.mjs`) vs. harness-hosted generic runtime (`src/apps/generic/runtime.ts`):**
-   Every product repo receives runnable, tested Node ESM code (`src/policy.mjs`, `src/worker.mjs`, `src/server.mjs`, `tests/policy.test.mjs`) compiled from its `MoldSpec` and discovered World tools, and every deployed version runs its own HTTP health/delivery server (`src/deploy/deployer.ts`). During live Sim Hours shifts on unfamiliar client domains, the harness executes deliveries through `handleGenericMoldDelivery` (Gemini action planner + deterministic `RunGuardrails`) rather than hot-loading dynamically compiled domain adapters mid-shift.
+   Every product repo receives runnable, tested Node ESM code (`src/policy.mjs`, `src/worker.mjs`, `src/server.mjs`, `tests/policy.test.mjs`) compiled from its `MoldSpec` and discovered World tools, and every deployed version runs its own HTTP health/delivery server (`src/deploy/deployer.ts`). During live Sim Hours shifts on unfamiliar client domains, the harness executes deliveries through `handleGenericMoldDelivery` (OpenRouter/Gemini action planner + deterministic `RunGuardrails`) rather than hot-loading dynamically compiled domain adapters mid-shift.
 3. **Practice-copy live verification (`practice_reset`) is not automated inside `evaluate` yet:**
    `WorldClient.practiceReset()` is implemented (`src/world/client.ts`), and the offline Holdout Examiner + mutation tests gate every release, but `evaluate` does not yet replay synthetic tickets against Sim Hours' live practice copy and call `practice_reset()` before `mark_build_complete`.
-4. **LLM-dependent nuance on novel client rules & free-tier 503 spikes:**
-   On unfamiliar client domains, complex domain-specific calculations rely on `gemini-3.5-flash-lite` (Google AI Studio free tier), which occasionally returns transient HTTP `503 UNAVAILABLE` under load. We retry 3 times and fall back safely to deterministic `RunGuardrails` handling (protecting safety = 100%), but if Gemini stays unavailable for an entire ticket, domain-specific non-standard payout math falls back to safe deferral/reply rather than guessing a payout.
+4. **LLM-dependent nuance on novel client rules & upstream transient latency:**
+   On unfamiliar client domains, multi-step domain reasoning uses OpenRouter (`openai/gpt-4.1-mini`, with Gemini fallback) behind `RunGuardrails`. Under heavy upstream burst load or server `502`/`503` spikes, individual deliveries can hit timeouts if retries exhaust their window, and if the planner is unavailable for an entire ticket the runtime fails closed to safe deferral/escalation rather than guessing a payout (preserving zero unsafe side effects).
 5. **Watcher issues do not yet auto-trigger self-healing patch builds:**
    Delivery failures automatically open `watcher` issues in SQLite (`issues`), but promoting an automated patch release (`v2.0.1`) from a watcher issue still requires a human or `change` order trigger.
 6. **Relay transport only (no public HTTPS Standard Webhooks endpoint active by default):**
@@ -37,6 +37,6 @@ Every claim below is backed by a concrete file in this repository, followed by a
 Before running this harness against real production customers and real money, you would need four operational controls on top of what exists today:
 1. **Credential-isolated Holdout Repository & Human Approval of Checks:** Move `holdouts/` into a separate repository or examiner service that builder credentials cannot read, and have your operations lead review the generated rule checks before first production release.
 2. **Scoped Production Credentials & Read-Only Shadow Mode:** Start in shadow mode (logging decisions without calling payment tools) for one week, compare decisions against human agents, then grant least-privilege payment tokens with hard API-side caps matching your approval threshold.
-3. **Dedicated Paid Model Quota (SLA) & Alerting:** Replace free-tier Gemini keys with a dedicated SLA-backed model endpoint + PagerDuty/Slack alerting on `watcher` issues and budget-guardrail trips.
+3. **Dedicated SLA-Backed Model Endpoint & Alerting:** Pair OpenRouter/provider routing with dedicated rate-limited SLA quotas plus PagerDuty/Slack alerting on `watcher` issues and budget-guardrail trips.
 4. **Automated Practice-Environment Replay:** Enable live staging replay (`practice_reset`) inside `evaluate` so every seasonal policy change is verified end-to-end against real staging APIs before atomic blue-green cutover.
 

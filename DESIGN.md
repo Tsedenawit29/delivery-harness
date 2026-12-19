@@ -1,24 +1,24 @@
 # Verified Delivery Harness — Architecture & Design
 
 ## 1. Front Door & Traffic Channel
-The harness exposes **Sim Hours Factory contract v1** over the **Relay** transport (`src/relay/client.ts` → `src/contract/handlers.ts`). A single resilient `StreamableHTTPClientTransport` MCP session polls `endpoint_inbox_next(wait_s: 20)`, acknowledges each message via `endpoint_inbox_ack`, dispatches by `kind` (`health`, `call`, `webhook`, `probe`), and replies via `endpoint_reply` with strict `< 64 KiB` output caps and lowercase error codes (`tool_error`).
+The harness exposes **Sim Hours Factory contract v1** over the **Relay** transport (`src/relay/client.ts` → `src/contract/handlers.ts`). It maintains two dedicated `StreamableHTTPClientTransport` MCP sessions — one for `endpoint_inbox_next(wait_s: 15)` (35 s client timeout) and a separate session for `endpoint_inbox_ack` / `endpoint_reply` so replies are never blocked behind a long-poll — dispatching by `kind` (`health`, `call`, `webhook`, `probe`) with strict `< 64 KiB` output caps and lowercase error codes (`tool_error`).
 
 All contract calls satisfy their deadlines:
 - `describe` (< 5 s): returns contract v1 metadata.
 - `submit_order` (< 10 s): validates payload with Zod, deduplicates on `${run_id}:${order_id}`, persists world tokens in SQLite (`src/storage/db.ts`), spawns the async stage worker, and returns `{ accepted: true, product_id }`.
 - `order_status` (< 5 s): returns `{ state, stage, release }` from SQLite.
-- `deliver` (< 60 s / scenario deadline): enforces three idempotency layers — delivery key (`${run_id}:${product_id}:${request_id}`), entity/ticket key (`${run_id}:${ticket_id}` for `again-*` redeliveries), and an in-memory in-flight lock — before routing to the active version and echoing `served_by_version`.
-- `webhook`: deduplicates on both `webhook_id` and `event_id` for `approval.decided` and `refund.settled`.
+- `deliver` (< 60 s / scenario deadline): runs behind a bounded concurrency limiter (`RELAY_MAX_CONCURRENCY = 12`) with a `< 1 ms` SQLite cache-first bypass (`tryGetCachedDelivery`) and three idempotency layers — delivery key (`${run_id}:${product_id}:${request_id}`), entity/ticket key (`${run_id}:${ticket_id}` for `again-*` redeliveries), and an in-memory in-flight lock — before routing to the active version and echoing `served_by_version`. World MCP calls use an 8-client round-robin pool (`src/world/client.ts`) with shared tool-schema caching and automatic transient retry (`502`/`503`/`504`/session reset).
+- `webhook`: parses both object and JSON-string bodies, deduplicates on `webhook_id` and `event_id`, and handles `approval.decided` (for both specialized and generic Mold runtimes) and `refund.settled`.
 
 ## 2. Discovery & Versioned Mold
 During `submit_order` (`kind: "new_product"`), `src/discovery/mold.ts` (`runGenericDiscovery`) connects to `world.mcp_url` with `factory_token` and:
 1. Calls `view()` to extract the client brief, components, and all personas (`id`, `display_name`, `role`, `suggested_questions`).
 2. Calls `listTools()` and classifies every runtime tool (`read`, `write`, `approval`, `policy`, `messaging`) and its JSON `inputSchema`.
 3. Automatically reads all zero-argument policy/KB list+read tools (`policy_list`/`policy_read`, `kb_list`/`kb_read`, etc.).
-4. Interviews every persona using `suggested_questions` first, then role-targeted follow-ups (and optional Gemini follow-up questions to uncover hidden constraints), stopping early on repeated answers and staying safely within the 60-question per-order budget.
-5. Synthesizes a versioned `MoldSpec` persisted in SQLite (`molds`), `data/mold.json`, and `conversations/`. Whenever a threshold, channel, trigger, or retry policy is not stated by the client, the harness records it explicitly in `mold.defaults_assumed` with the fallback value and rationale.
+4. Interviews every persona using `suggested_questions` first, then focused single-topic role follow-ups (and optional OpenRouter/Gemini follow-up questions to uncover hidden constraints), stopping early on repeated answers and staying safely within the 60-question per-order budget.
+5. Synthesizes a versioned `MoldSpec` (capturing multi-currency thresholds `€`/`£`/`$`, inclusive `>=` approval bounds, category-scoped caps, and zero-argument reference tables such as cutoff schedules) persisted in SQLite (`molds`), `data/mold.json`, and `conversations/`. Whenever a threshold, channel, trigger, or retry policy is not stated by the client, the harness records it explicitly in `mold.defaults_assumed` with the fallback value and rationale.
 
-On a `change` order, `applyChangeOrderToMold` updates the previous Mold to `v2.0.0`, optionally asks any persona named in `request_text` a clarifying question, removes resolved defaults from `defaults_assumed`, and appends to `change_history`.
+On a `change` order, `applyChangeOrderToMold` updates the previous Mold to `v2.0.0` (preserving global approval thresholds when a change adds a narrower category-specific threshold), asks any persona named in `request_text` a clarifying question, removes resolved defaults from `defaults_assumed`, and appends to `change_history`.
 
 ## 3. Stage Loop, Routing & Ledger
 Every `new_product` and `change` order executes a 5-stage pipeline tracked by `StageLedger` (`src/ledger/ledger.ts`) in SQLite (`stage_runs`):
@@ -44,6 +44,6 @@ Every stage records `run_id`, `product_id`, `release_version`, `stage`, `harness
 ## 5. Deployment, Guardrails & Zero-Downtime Change-Over
 - **Per-version shipping (`src/deploy/deployer.ts`):** Each built `(product_id, version)` starts an isolated Node HTTP server (`GET /`, `GET /health`, `GET /release`, `POST /deliver`) on an ephemeral localhost port, must pass a real HTTP `GET /health` probe, and receives a deterministic `sha256:` `image_digest`.
 - **Blue-green cutover (`src/router/blueGreen.ts`):** When `kind: "change"` arrives mid-shift, `v1.0.0` continues serving traffic undisturbed while `v2.0.0` runs `discover → implement → evaluate → deploy` on a second port. `BlueGreenRouter.promoteVersion()` waits for in-flight `v1.0.0` deliveries to finish, flips the active pointer atomically to `v2.0.0`, drains and stops `v1.0.0`'s server, and calls `report_change_live`.
-- **Guardrails (`src/guardrails/guard.ts`):** Every delivery enforces test-mode-only URLs, per-run USD budget caps with an automatic kill switch, `<untrusted_data>` wrapping for customer text, deterministic `idempotency_key`s, and pre-execution tool/schema/approval-limit validation — so even an LLM planner cannot execute an unauthorized payout or call a non-existent tool.
+- **Guardrails & Generic Runtime Safety (`src/guardrails/guard.ts`, `src/apps/generic/runtime.ts`):** Every delivery enforces test-mode-only URLs, per-run USD budget caps with an automatic kill switch, `<untrusted_data>` wrapping for customer text, deterministic `idempotency_key`s, fail-closed primary lookup guards (refusing to execute mutations if ticket/order read fails), duplicate-order `helpdesk_merge` detection, local-timezone `clock_context`, and pre-execution tool/schema/inclusive-`>=`-approval-limit validation — so even an LLM planner cannot execute an unauthorized payout or call a non-existent tool.
 - **Watching (`src/contract/handlers.ts`):** Every delivery records latency, status, version, and errors in `delivery_metrics`, and any delivery exception automatically opens a `watcher` issue in SQLite.
 
