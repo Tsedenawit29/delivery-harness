@@ -110,12 +110,18 @@ Sim Hours Relay (Streamable HTTP MCP)
 
 | Stage | Harness ID | Model | Role |
 |---|---|---|---|
-| `discover` | `verified-delivery-harness:discovery` | `LLM_MODEL` (e.g. `gemini-3.5-flash-lite`) / `deterministic-local` | Multi-persona discovery & doc reader |
+| `discover` | `verified-delivery-harness:discovery` | `LLM_MODEL` (e.g. `openai/gpt-4.1-mini` via OpenRouter, or Gemini fallback) / `deterministic-local` | Multi-persona discovery & doc reader |
 | `plan` | `verified-delivery-harness:planner` | `LLM_MODEL` / `deterministic-local` | Mold persistence & issue creation |
 | `implement` | `verified-delivery-harness:builder` | `LLM_MODEL` / `deterministic-local` | Product codegen + Git/GitHub publishing |
 | `evaluate` | `verified-delivery-harness:holdout-examiner` | `EXAMINER_MODEL` (default `<LLM_MODEL>-examiner` / `deterministic-examiner-v1`) | Isolated holdout checks, `pass^3` trials & 5-mutant gate |
 | `deploy` | `verified-delivery-harness:blue-green-deployer` | `deterministic-router` | Per-version HTTP server, `/health` probe & atomic cutover |
 | `operate` | `verified-delivery-harness:generic-runtime` | `LLM_MODEL` + deterministic `RunGuardrails` | Live traffic execution |
+
+## Companion Repositories & Exported Evidence
+
+- **Generated product repository:** `https://github.com/tsedenawit-vdh-products/vdh-product-new_product` (created and pushed automatically under the harness's GitHub Organization identity with `v1.0.0` and `v2.0.0` releases and issues).
+- **Isolated holdout checks repository:** `https://github.com/tsedenawit-vdh-products/vdh-holdouts-new_product` (holds `checks-v1.0.0.json`, `checks-v2.0.0.json`, `gate-report-v1.0.0.json`, and `gate-report-v2.0.0.json`, strictly outside the product repository).
+- **Evidence in this harness repository:** `DESIGN.md`, `CLAIMS.md`, `RELEASES.md`, `RESULTS.md`, `conversations/`, `ledger/`, and `deliveries/` (all figures generated directly from SQLite via `npm run export-evidence`).
 
 ## Credits & Attribution
 
