@@ -2,11 +2,11 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { ContractHandlers, type LoggerFn } from "../contract/handlers.js";
 
 export const MAX_REPLY_BYTES = 64 * 1024; // 64 KiB
-const DEFAULT_WAIT_S = 10;
+const DEFAULT_WAIT_S = 15;
 const INITIAL_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 15_000;
 const DEFAULT_MAX_CONCURRENT_DELIVERIES = 12;
-const DEFAULT_INBOX_POLLERS = 3;
+const DEFAULT_INBOX_POLLERS = 1;
 
 function isTransientRelayError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -523,7 +523,7 @@ export class RelayClient {
     let localClient: Client | null = null;
     let localTransport: StreamableHTTPClientTransport | null = null;
     let backoffMs = INITIAL_BACKOFF_MS;
-    const pollTimeoutMs = (this.waitSeconds + 6) * 1_000;
+    const pollTimeoutMs = (this.waitSeconds + 20) * 1_000;
 
     const closeLocal = async () => {
       const t = localTransport;
@@ -582,7 +582,7 @@ export class RelayClient {
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
     let backoffMs = INITIAL_BACKOFF_MS;
-    const pollTimeoutMs = (this.waitSeconds + 6) * 1_000;
+    const pollTimeoutMs = (this.waitSeconds + 20) * 1_000;
 
     // Ensure primary connection is up before spawning auxiliary wave-draining pollers
     while (!signal.aborted && !this.client) {
