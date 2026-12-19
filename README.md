@@ -121,7 +121,7 @@ Sim Hours Relay (Streamable HTTP MCP)
 
 - **Generated product repository:** `https://github.com/tsedenawit-vdh-products/vdh-product-new_product` (created and pushed automatically under the harness's GitHub Organization identity with `v1.0.0` and `v2.0.0` releases and issues).
 - **Isolated holdout checks repository:** `https://github.com/tsedenawit-vdh-products/vdh-holdouts-new_product` (holds `checks-v1.0.0.json`, `checks-v2.0.0.json`, `gate-report-v1.0.0.json`, and `gate-report-v2.0.0.json`, strictly outside the product repository).
-- **Evidence in this harness repository:** `DESIGN.md`, `CLAIMS.md`, `RELEASES.md`, `RESULTS.md`, `conversations/`, `ledger/`, and `deliveries/` (all figures generated directly from SQLite via `npm run export-evidence`).
+- **Evidence in this harness repository:** `DESIGN.md`, `CLAIMS.md`, `RELEASES.md`, `RESULTS.md`, `conversations/`, `molds/`, `gate-reports/`, `ledger/`, and `deliveries/` (all figures generated directly from SQLite via `npm run export-evidence`).
 
 ## Credits & Attribution
 

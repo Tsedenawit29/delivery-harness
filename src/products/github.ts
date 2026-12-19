@@ -22,6 +22,12 @@ export interface GitHubIssueInfo {
   htmlUrl: string;
 }
 
+export interface GitHubPullRequestInfo {
+  number: number;
+  htmlUrl: string;
+  mergeCommitSha?: string;
+}
+
 export interface GitHubFetchLike {
   (url: string, init?: RequestInit): Promise<{
     ok: boolean;
@@ -238,6 +244,63 @@ export class GitHubProductPublisher {
       headers: this.headers(),
       body: JSON.stringify({ state: "closed" }),
     });
+  }
+
+  /**
+   * Opens a Pull Request from `head` into `base` (default `main`) and merges it
+   * via the GitHub REST API, returning the PR number, URL, and merge commit SHA.
+   * Returns `null` if the remote does not support/accept PR creation (e.g. initial
+   * empty repository with no base branch yet), allowing safe fallback to pushing `main`.
+   */
+  async createAndMergePullRequest(
+    productId: string,
+    params: {
+      head: string;
+      base?: string;
+      title: string;
+      body: string;
+    },
+  ): Promise<GitHubPullRequestInfo | null> {
+    const name = this.getRepoName(productId);
+    const owner = this.config.owner;
+    const base = params.base ?? "main";
+    const pullsUrl = `${this.apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls`;
+
+    const createRes = await this.fetchImpl(pullsUrl, {
+      method: "POST",
+      headers: this.headers(),
+      body: JSON.stringify({
+        title: params.title.slice(0, 240),
+        head: params.head,
+        base,
+        body: params.body.slice(0, 4000),
+      }),
+    });
+
+    if (!createRes.ok) {
+      return null;
+    }
+
+    const pr = (await createRes.json()) as { number: number; html_url: string };
+    const mergeRes = await this.fetchImpl(`${pullsUrl}/${pr.number}/merge`, {
+      method: "PUT",
+      headers: this.headers(),
+      body: JSON.stringify({
+        commit_title: params.title.slice(0, 240),
+        merge_method: "merge",
+      }),
+    });
+
+    if (!mergeRes.ok) {
+      return { number: pr.number, htmlUrl: pr.html_url };
+    }
+
+    const merged = (await mergeRes.json()) as { sha?: string };
+    return {
+      number: pr.number,
+      htmlUrl: pr.html_url,
+      mergeCommitSha: merged.sha,
+    };
   }
 
   /**

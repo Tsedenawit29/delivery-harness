@@ -21,6 +21,8 @@ export interface ProductCommitResult {
   repoUrl?: string;
   githubIssueNumber?: number;
   githubIssueUrl?: string;
+  githubPrNumber?: number;
+  githubPrUrl?: string;
   pushedToGitHub?: boolean;
 }
 
@@ -324,15 +326,43 @@ export class ProductHomeManager {
     });
 
     let pushedToGitHub = false;
+    let ghPrNumber: number | undefined;
+    let ghPrUrl: string | undefined;
+    let finalCommitSha = local.commitSha;
     if (cloneUrl) {
       try {
-        this.github.pushBranch(local.repoPath, cloneUrl, "main");
-        pushedToGitHub = true;
+        // For change/fix updates on an existing repo, push a release branch and open+merge a PR
+        // linked to the GitHub issue and Sim Hours run_id; fall back to direct `main` push for
+        // brand-new repos or if PR creation is unavailable.
+        const releaseBranch = `release/v${sanitizeProductId(params.version)}-${sanitizeProductId(params.orderId)}`;
+        if (params.kind !== "new_product") {
+          this.github.pushBranch(local.repoPath, cloneUrl, releaseBranch);
+          const pr = await this.github.createAndMergePullRequest(params.productId, {
+            head: releaseBranch,
+            base: "main",
+            title: `${params.kind} v${params.version}: ${params.summary.slice(0, 140)}`,
+            body:
+              `Order: \`${params.orderId}\`\nRun: \`${params.runId}\`\nVersion: \`${params.version}\`\nCommit: \`${local.commitSha}\`` +
+              (ghIssueNumber ? `\n\nCloses #${ghIssueNumber}` : ""),
+          });
+          if (pr) {
+            ghPrNumber = pr.number;
+            ghPrUrl = pr.htmlUrl;
+            if (pr.mergeCommitSha) {
+              finalCommitSha = pr.mergeCommitSha;
+            }
+            pushedToGitHub = true;
+          }
+        }
+        if (!pushedToGitHub) {
+          this.github.pushBranch(local.repoPath, cloneUrl, "main");
+          pushedToGitHub = true;
+        }
         if (ghIssueNumber !== undefined && params.closeIssue !== false) {
           await this.github.closeIssue(
             params.productId,
             ghIssueNumber,
-            local.commitSha,
+            finalCommitSha,
           );
         }
       } catch (err) {
@@ -344,9 +374,12 @@ export class ProductHomeManager {
 
     return {
       ...local,
+      commitSha: finalCommitSha,
       repoUrl,
       githubIssueNumber: ghIssueNumber,
       githubIssueUrl: ghIssueUrl,
+      githubPrNumber: ghPrNumber,
+      githubPrUrl: ghPrUrl,
       pushedToGitHub,
     };
   }
