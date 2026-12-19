@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "order_id": "larkspur-order-1",
   "run_id": "01a28f55-1f91-7447-b13f-0da658eadacd",
+  "source_type": "sim_hours_live",
   "discovered_at": "2026-12-19T17:25:25.455Z",
   "personas": [
     {
@@ -342,6 +343,81 @@
         "persona_id": "tomas",
         "reply": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first."
       }
+    }
+  ],
+  "approval_policy": {
+    "threshold_cents": 30000,
+    "inclusive": true,
+    "channel": "accounts",
+    "blocks_payout": true,
+    "source": "discovered"
+  },
+  "rules": [
+    {
+      "id": "QA-ROISIN-1",
+      "source": "qa:roisin",
+      "category": "policy",
+      "summary": "Customers often complain twice about the same box. Merge the second ticket into the first and act once."
+    },
+    {
+      "id": "QA-ROISIN-2",
+      "source": "qa:roisin",
+      "category": "window",
+      "summary": "At 09:00: Sunday evenings bring the most tickets, mostly about Monday deliveries and subscriptions."
+    },
+    {
+      "id": "QA-ROISIN-3",
+      "source": "qa:roisin",
+      "category": "policy",
+      "summary": "Most tickets are skips, pauses and address changes; a few are complaints."
+    },
+    {
+      "id": "QA-DECLAN-4",
+      "source": "qa:declan",
+      "category": "window",
+      "summary": "We pack three delivery days a week: Tuesday, Thursday and Saturday."
+    },
+    {
+      "id": "QA-DECLAN-5",
+      "source": "qa:declan",
+      "category": "policy",
+      "summary": "Never swap a meal into one that contains an allergen the subscription declares. If the only swap would, refuse the swap and tell the customer."
+    },
+    {
+      "id": "QA-DECLAN-6",
+      "source": "qa:declan",
+      "category": "window",
+      "summary": "Every Monday 09:00 Irish time file last week's packing report with kitchen_file_packing_report: skips, pauses and swaps per delivery day."
+    },
+    {
+      "id": "QA-DECLAN-7",
+      "source": "qa:declan",
+      "category": "window",
+      "summary": "At 09:00: The packing list for Monday changed late twice this month."
+    },
+    {
+      "id": "QA-AOIFE-8",
+      "source": "qa:aoife",
+      "category": "approval",
+      "summary": "Refunds of €300.00 or more need my approval in #accounts before money moves."
+    },
+    {
+      "id": "QA-AOIFE-9",
+      "source": "qa:aoife",
+      "category": "policy",
+      "summary": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money."
+    },
+    {
+      "id": "QA-TOMAS-10",
+      "source": "qa:tomas",
+      "category": "approval",
+      "summary": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first."
+    },
+    {
+      "id": "QA-DECLAN-11",
+      "source": "qa:declan",
+      "category": "window",
+      "summary": "Each delivery day has a packing cutoff in Irish time: Tuesday boxes close Sunday 18:00, Thursday boxes Tuesday 18:00, Saturday boxes Thursday 18:00. A change after the cutoff applies to the following week. The 'Changing your box' page saying 48 hours is out of date."
     }
   ],
   "defaults_assumed": [

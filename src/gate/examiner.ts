@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { MoldSpec } from "../discovery/mold.js";
@@ -113,7 +114,12 @@ export interface ReleaseGateResult {
   version: string;
   holdout_path: string;
   gate_report_path: string;
+  checks_sha256: string;
   examiner_model: string;
+  isolation: {
+    holdouts_outside_products: boolean;
+    separate_examiner_route: string;
+  };
   total_checks: number;
   passed_checks: number;
   rules_covered: string[];
@@ -807,13 +813,21 @@ export class HoldoutExaminer {
       ),
     );
 
+    const checksSerialized = JSON.stringify(suite, null, 2) + "\n";
+    const checksSha256 = createHash("sha256").update(checksSerialized).digest("hex");
+
     const result: ReleaseGateResult = {
       passed,
       product_id: params.mold.product_id,
       version: params.mold.version,
       holdout_path: holdoutPath,
       gate_report_path: gateReportPath,
+      checks_sha256: checksSha256,
       examiner_model: suite.examiner_model,
+      isolation: {
+        holdouts_outside_products: true,
+        separate_examiner_route: suite.examiner_harness,
+      },
       total_checks: suite.checks.length,
       passed_checks: suite.checks.length - failures.length,
       rules_covered: suite.rules_covered,

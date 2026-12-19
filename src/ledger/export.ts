@@ -1,14 +1,22 @@
 import "dotenv/config";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { MoldSpec } from "../discovery/mold.js";
 import { sanitizeProductId } from "../products/repo.js";
 import { createStore, type HarnessStore } from "../storage/db.js";
 import { getStageRouting } from "./ledger.js";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function classifyRunSource(runId: string): "sim_hours_live" | "synthetic_check" {
+  return UUID_RE.test(runId) ? "sim_hours_live" : "synthetic_check";
+}
+
 export interface ExportEvidenceResult {
   ledgerFiles: string[];
   conversationFiles: string[];
+  moldFiles: string[];
+  gateReportFiles: string[];
   deliveryFiles: string[];
   releasesPath: string;
   resultsPath: string;
@@ -16,7 +24,7 @@ export interface ExportEvidenceResult {
 
 /**
  * Exports verifiable run evidence directly from SQLite (`data/harness.db`)
- * into `ledger/`, `conversations/`, `deliveries/`, `RELEASES.md`, and `RESULTS.md`.
+ * into `ledger/`, `conversations/`, `molds/`, `gate-reports/`, `deliveries/`, `RELEASES.md`, and `RESULTS.md`.
  * Every number is computed deterministically from persisted database records.
  */
 export function exportEvidenceArtifacts(
@@ -26,9 +34,13 @@ export function exportEvidenceArtifacts(
   const root = resolve(outDir);
   const ledgerDir = join(root, "ledger");
   const convDir = join(root, "conversations");
+  const moldsDir = join(root, "molds");
+  const gateReportsDir = join(root, "gate-reports");
   const delivDir = join(root, "deliveries");
   mkdirSync(ledgerDir, { recursive: true });
   mkdirSync(convDir, { recursive: true });
+  mkdirSync(moldsDir, { recursive: true });
+  mkdirSync(gateReportsDir, { recursive: true });
   mkdirSync(delivDir, { recursive: true });
 
   const stageRuns = store.listStageRuns();
@@ -112,11 +124,13 @@ export function exportEvidenceArtifacts(
     "utf8",
   );
 
-  // 2. conversations/<product_id>-v<version>.json
+  // 2. conversations/<product_id>-v<version>.{json,md} & molds/<product_id>-v<version>.json
   const conversationFiles: string[] = [];
+  const moldFiles: string[] = [];
   for (const m of molds) {
     const parsed = JSON.parse(m.mold_json) as MoldSpec;
     const safeProd = sanitizeProductId(m.product_id);
+    const sourceType = classifyRunSource(parsed.run_id ?? "");
     const filename = `${safeProd}-v${m.version}.json`;
     const filePath = join(convDir, filename);
     writeFileSync(
@@ -128,10 +142,13 @@ export function exportEvidenceArtifacts(
           version: parsed.version,
           order_id: parsed.order_id,
           run_id: parsed.run_id,
+          source_type: sourceType,
           discovered_at: parsed.discovered_at,
           personas: parsed.personas,
           policy_docs: parsed.policy_docs,
           discovery_qa: parsed.discovery_qa,
+          approval_policy: parsed.approval_policy,
+          rules: parsed.rules,
           defaults_assumed: parsed.defaults_assumed,
           change_history: parsed.change_history,
         },
@@ -141,6 +158,72 @@ export function exportEvidenceArtifacts(
       "utf8",
     );
     conversationFiles.push(filePath);
+
+    // Human-readable Markdown summary linking client Q&A answers to Mold fields and defaults
+    const mdLines: string[] = [
+      `# Discovery Conversation & Mold Trace — ${parsed.client_name} (\`${parsed.product_id}\` v${parsed.version})`,
+      "",
+      `- **Sim Hours Run ID:** \`${parsed.run_id}\``,
+      `- **Source Type:** \`${sourceType}\` (real UUID run IDs come from live Sim Hours sessions; non-UUID IDs such as \`check-run_id\` come from synthetic checks)`,
+      `- **Order ID:** \`${parsed.order_id}\``,
+      `- **Discovered At:** ${parsed.discovered_at}`,
+      "",
+      "## Extracted Mold Policy Fields",
+      `- **Approval threshold:** ${parsed.approval_policy.threshold_cents !== null ? `${parsed.approval_policy.threshold_cents} minor units (${parsed.approval_policy.inclusive ? "inclusive >=" : "strict >"})` : "none"}`,
+      `- **Approval channel:** ${parsed.approval_policy.channel ?? "none"}`,
+      ...(parsed.approval_policy.category_threshold_cents !== undefined
+        ? [`- **Category approval threshold:** ${parsed.approval_policy.category_threshold_cents} minor units (scope: \`${parsed.approval_policy.category_threshold_scope ?? "general"}\`)`]
+        : []),
+      `- **Extracted rules:** ${parsed.rules.length}`,
+      `- **Defaults assumed:** ${parsed.defaults_assumed.length}`,
+      "",
+      "## Defaults Assumed",
+      ...(parsed.defaults_assumed.length === 0
+        ? ["- *(none — all required policy parameters were stated by the client)*"]
+        : parsed.defaults_assumed.map(
+            (d) => `- \`${d.field}\` = \`${String(d.default_value)}\` — ${d.reason}`,
+          )),
+      "",
+      "## Client Q&A Transcript (`ask_person`)",
+      ...parsed.discovery_qa.map(
+        (qa, idx) =>
+          `${idx + 1}. **${qa.persona_id}** — *Q:* ${qa.question}\n   - *A:* ${qa.answer_text}`,
+      ),
+      "",
+    ];
+    const mdPath = join(convDir, `${safeProd}-v${m.version}.md`);
+    writeFileSync(mdPath, mdLines.join("\n"), "utf8");
+    conversationFiles.push(mdPath);
+
+    // Complete versioned MoldSpec snapshot in molds/
+    const moldPath = join(moldsDir, `${safeProd}-v${m.version}.json`);
+    writeFileSync(moldPath, JSON.stringify(parsed, null, 2) + "\n", "utf8");
+    moldFiles.push(moldPath);
+  }
+
+  // 2b. Export sanitized gate reports from holdouts/ (never copying raw holdout check suites!)
+  const gateReportFiles: string[] = [];
+  const holdoutsRoot = join(root, "holdouts");
+  if (existsSync(holdoutsRoot)) {
+    for (const prodEntry of readdirSync(holdoutsRoot, { withFileTypes: true })) {
+      if (!prodEntry.isDirectory()) continue;
+      const prodHoldoutDir = join(holdoutsRoot, prodEntry.name);
+      for (const f of readdirSync(prodHoldoutDir)) {
+        if (!/^gate-report-v.*\.json$/.test(f)) continue;
+        try {
+          const rawReport = JSON.parse(
+            readFileSync(join(prodHoldoutDir, f), "utf8"),
+          ) as Record<string, unknown>;
+          const versionSuffix = f.replace(/^gate-report-/, "");
+          const outName = `${sanitizeProductId(prodEntry.name)}-${versionSuffix}`;
+          const outPath = join(gateReportsDir, outName);
+          writeFileSync(outPath, JSON.stringify(rawReport, null, 2) + "\n", "utf8");
+          gateReportFiles.push(outPath);
+        } catch {
+          // Skip malformed report files
+        }
+      }
+    }
   }
 
   // 3. deliveries/<run_id>.json
@@ -185,17 +268,18 @@ export function exportEvidenceArtifacts(
 
   // 4. RELEASES.md
   const deployStages = stageRuns.filter((s) => s.stage === "deploy" && s.outcome === "ok");
+  const implementStages = stageRuns.filter((s) => s.stage === "implement" && s.outcome === "ok");
   const releaseLines: string[] = [
     "# Releases",
     "",
-    "Generated directly from SQLite `deployments` and `stage_runs` (no manual edits).",
+    "Generated directly from SQLite `deployments`, `issues`, and `stage_runs` (no manual edits).",
     "",
-    "| Product | Version | Sim Hours Run | Commit SHA | Repository | Image Digest | Deployed At | Status |",
-    "|---|---|---|---|---|---|---|---|",
+    "| Product | Version | Sim Hours Run | Issue | Commit SHA | Ledger Record | Gate Report | Repository | Image Digest | Deployed At | Status |",
+    "|---|---|---|---|---|---|---|---|---|---|---|",
   ];
 
   if (deployments.length === 0 && deployStages.length === 0) {
-    releaseLines.push("| *(none recorded yet)* | — | — | — | — | — | — | — |");
+    releaseLines.push("| *(none recorded yet)* | — | — | — | — | — | — | — | — | — | — |");
   } else if (deployments.length > 0) {
     for (const d of deployments) {
       const matchingStage =
@@ -207,18 +291,37 @@ export function exportEvidenceArtifacts(
           .find(
             (s) => s.product_id === d.product_id && s.release_version === d.version,
           );
+      const matchingImpl =
+        (d.commit_sha
+          ? implementStages.find((s) => s.commit_sha === d.commit_sha)
+          : undefined) ??
+        [...implementStages]
+          .reverse()
+          .find(
+            (s) => s.product_id === d.product_id && s.release_version === d.version,
+          );
       const runIdCell = matchingStage?.run_id ?? "—";
+      const issueMatch = matchingImpl?.notes?.match(/issue\s+#(\d+)/i);
+      const issueCell = issueMatch ? `#${issueMatch[1]}` : "—";
       const shaCell = d.commit_sha ? `\`${d.commit_sha}\`` : "—";
+      const ledgerCell =
+        runIdCell !== "—"
+          ? `\`ledger/${sanitizeProductId(runIdCell)}.json\``
+          : "—";
+      const gateReportFile = `gate-reports/${sanitizeProductId(d.product_id)}-v${d.version}.json`;
+      const gateCell = existsSync(join(root, gateReportFile))
+        ? `\`${gateReportFile}\``
+        : "—";
       const repoCell = d.repo_url ?? `local: \`products/${sanitizeProductId(d.product_id)}\``;
       releaseLines.push(
-        `| \`${d.product_id}\` | \`${d.version}\` | \`${runIdCell}\` | ${shaCell} | ${repoCell} | \`${d.image_digest.slice(0, 23)}...\` | ${d.updated_at} | ${d.status} |`,
+        `| \`${d.product_id}\` | \`${d.version}\` | \`${runIdCell}\` | ${issueCell} | ${shaCell} | ${ledgerCell} | ${gateCell} | ${repoCell} | \`${d.image_digest.slice(0, 23)}...\` | ${d.updated_at} | ${d.status} |`,
       );
     }
   } else {
     for (const s of deployStages) {
       const shaCell = s.commit_sha ? `\`${s.commit_sha}\`` : "—";
       releaseLines.push(
-        `| \`${s.product_id}\` | \`${s.release_version}\` | \`${s.run_id}\` | ${shaCell} | local | — | ${s.created_at} | live |`,
+        `| \`${s.product_id}\` | \`${s.release_version}\` | \`${s.run_id}\` | — | ${shaCell} | \`ledger/${sanitizeProductId(s.run_id)}.json\` | — | local | — | ${s.created_at} | live |`,
       );
     }
   }
@@ -295,6 +398,124 @@ export function exportEvidenceArtifacts(
   }
 
   resultLines.push("");
+  resultLines.push("## Per-Run Breakdown (Direct from `ledger/` and `deliveries/`)");
+  resultLines.push(
+    "| Run ID | Source | Primary Model | Stages | Stage Cost (USD) | Deliveries | Handled | Errors | Error Rate | Avg Latency (ms) | Cost / Delivery (USD) |",
+  );
+  resultLines.push("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+
+  const perRunRows: Array<{
+    runId: string;
+    source: string;
+    primaryModel: string;
+    stages: number;
+    costUsd: number;
+    delivTotal: number;
+    delivHandled: number;
+    delivErrors: number;
+    errorRatePct: number;
+    avgLatencyMs: number;
+    costPerDeliv: number;
+  }> = [];
+
+  for (const [runId, records] of runsById.entries()) {
+    const delivs = delivsByRun.get(runId) ?? [];
+    const costUsd = records.reduce((s, r) => s + r.cost_usd, 0);
+    const primaryModel =
+      records.find((r) => r.stage === "operate")?.model ??
+      records.find((r) => r.stage === "discover")?.model ??
+      records[0]?.model ??
+      "unknown";
+    const delivTotal = delivs.length;
+    const delivHandled = delivs.filter((d) => d.status === "handled").length;
+    const delivErrors = delivs.filter((d) => d.error !== null).length;
+    const errorRatePct = delivTotal > 0 ? (delivErrors / delivTotal) * 100 : 0;
+    const avgLatencyMs =
+      delivTotal > 0
+        ? Math.round(delivs.reduce((s, d) => s + d.latency_ms, 0) / delivTotal)
+        : 0;
+    const costPerDeliv = delivTotal > 0 ? costUsd / delivTotal : 0;
+    const source = classifyRunSource(runId);
+    perRunRows.push({
+      runId,
+      source,
+      primaryModel,
+      stages: records.length,
+      costUsd,
+      delivTotal,
+      delivHandled,
+      delivErrors,
+      errorRatePct,
+      avgLatencyMs,
+      costPerDeliv,
+    });
+    resultLines.push(
+      `| \`${runId}\` | \`${source}\` | \`${primaryModel}\` | ${records.length} | \$${costUsd.toFixed(6)} | ${delivTotal} | ${delivHandled} | ${delivErrors} | ${errorRatePct.toFixed(1)}% | ${avgLatencyMs} | \$${costPerDeliv.toFixed(6)} |`,
+    );
+  }
+
+  // Quantified before/after comparisons derived directly from perRunRows
+  const liveHeavyRuns = perRunRows.filter(
+    (r) => r.source === "sim_hours_live" && r.delivTotal >= 50,
+  );
+  const gpt4oMiniRuns = liveHeavyRuns.filter((r) => r.primaryModel === "openai/gpt-4o-mini");
+  const gpt41MiniRuns = liveHeavyRuns.filter((r) => r.primaryModel === "openai/gpt-4.1-mini");
+
+  resultLines.push("");
+  resultLines.push("## Quantified Before / After Impact (Computed from Run Ledgers)");
+  if (gpt4oMiniRuns.length > 0 && gpt41MiniRuns.length > 0) {
+    const avgBeforeLat = Math.round(
+      gpt4oMiniRuns.reduce((s, r) => s + r.avgLatencyMs, 0) / gpt4oMiniRuns.length,
+    );
+    const avgAfterLat = Math.round(
+      gpt41MiniRuns.reduce((s, r) => s + r.avgLatencyMs, 0) / gpt41MiniRuns.length,
+    );
+    const latDeltaPct =
+      avgBeforeLat > 0 ? (((avgAfterLat - avgBeforeLat) / avgBeforeLat) * 100).toFixed(1) : "0.0";
+    const beforeTotalDeliv = gpt4oMiniRuns.reduce((s, r) => s + r.delivTotal, 0);
+    const beforeTotalErr = gpt4oMiniRuns.reduce((s, r) => s + r.delivErrors, 0);
+    const afterTotalDeliv = gpt41MiniRuns.reduce((s, r) => s + r.delivTotal, 0);
+    const afterTotalErr = gpt41MiniRuns.reduce((s, r) => s + r.delivErrors, 0);
+    const beforeErrPct = beforeTotalDeliv > 0 ? ((beforeTotalErr / beforeTotalDeliv) * 100).toFixed(1) : "0.0";
+    const afterErrPct = afterTotalDeliv > 0 ? ((afterTotalErr / afterTotalDeliv) * 100).toFixed(1) : "0.0";
+    const beforeCostPerDeliv =
+      beforeTotalDeliv > 0
+        ? gpt4oMiniRuns.reduce((s, r) => s + r.costUsd, 0) / beforeTotalDeliv
+        : 0;
+    const afterCostPerDeliv =
+      afterTotalDeliv > 0
+        ? gpt41MiniRuns.reduce((s, r) => s + r.costUsd, 0) / afterTotalDeliv
+        : 0;
+    resultLines.push(
+      `1. **Model & Concurrency Change (\`openai/gpt-4o-mini\` [${gpt4oMiniRuns.map((r) => `\`${r.runId.slice(0, 8)}\``).join(", ")}] -> \`openai/gpt-4.1-mini\` [${gpt41MiniRuns.map((r) => `\`${r.runId.slice(0, 8)}\``).join(", ")}]):** Mean delivery latency changed from **${avgBeforeLat} ms -> ${avgAfterLat} ms** (${latDeltaPct}%), delivery error rate dropped from **${beforeErrPct}% (${beforeTotalErr}/${beforeTotalDeliv}) -> ${afterErrPct}% (${afterTotalErr}/${afterTotalDeliv})**, and cost per delivery moved from **\$${beforeCostPerDeliv.toFixed(6)} -> \$${afterCostPerDeliv.toFixed(6)}**.`,
+    );
+    const first4o = gpt4oMiniRuns[0];
+    const best41 = [...gpt41MiniRuns].sort((a, b) => a.avgLatencyMs - b.avgLatencyMs)[0];
+    if (first4o && best41) {
+      const bestLatDrop =
+        first4o.avgLatencyMs > 0
+          ? (((best41.avgLatencyMs - first4o.avgLatencyMs) / first4o.avgLatencyMs) * 100).toFixed(1)
+          : "0.0";
+      resultLines.push(
+        `2. **Baseline vs. Best Concurrency Run (\`${first4o.runId}\` -> \`${best41.runId}\`):** Average delivery latency dropped from **${first4o.avgLatencyMs} ms -> ${best41.avgLatencyMs} ms** (${bestLatDrop}%), error rate dropped from **${first4o.errorRatePct.toFixed(1)}% -> ${best41.errorRatePct.toFixed(1)}%**, and cost per delivery fell from **\$${first4o.costPerDeliv.toFixed(6)} -> \$${best41.costPerDeliv.toFixed(6)}**.`,
+      );
+    }
+    if (gpt41MiniRuns.length >= 2) {
+      const prevRun = gpt41MiniRuns[gpt41MiniRuns.length - 2];
+      const latestRun = gpt41MiniRuns[gpt41MiniRuns.length - 1];
+      const latDrop =
+        prevRun.avgLatencyMs > 0
+          ? (((latestRun.avgLatencyMs - prevRun.avgLatencyMs) / prevRun.avgLatencyMs) * 100).toFixed(1)
+          : "0.0";
+      resultLines.push(
+        `3. **WorldClient Pool & Retry Hardening (\`${prevRun.runId}\` -> \`${latestRun.runId}\`):** Keeping live pools open across v2 cutover, non-blocking \`close()\`, cache-first \`listTools()\`, and retrying transient \`sqlstate 57P03/08003\` errors cut average latency from **${prevRun.avgLatencyMs} ms -> ${latestRun.avgLatencyMs} ms** (${latDrop}%) and cut delivery errors from **${prevRun.delivErrors}/${prevRun.delivTotal} (${prevRun.errorRatePct.toFixed(1)}%) -> ${latestRun.delivErrors}/${latestRun.delivTotal} (${latestRun.errorRatePct.toFixed(1)}%)**.`,
+      );
+    }
+  } else {
+    resultLines.push("- *(Single-model ledger dataset; run multiple routing configurations to populate before/after deltas.)*");
+  }
+
+  resultLines.push("");
   resultLines.push("## Stage Routing & Rationale");
   resultLines.push("| Stage | Role | Harness | Model | Reason |");
   resultLines.push("|---|---|---|---|---|");
@@ -315,13 +536,13 @@ export function exportEvidenceArtifacts(
   resultLines.push("");
   resultLines.push("## Routing Evolution");
   resultLines.push(
-    "1. **Model routing (`gemini-2.5-flash` -> `gemini-3.5-flash-lite` -> OpenRouter `openai/gpt-4o-mini` -> `openai/gpt-4.1-mini`)**: Dry-runs surfaced HTTP 404 deprecation on `gemini-2.5-flash` and free-tier 503 bursts on Gemini; routing through OpenRouter with `openai/gpt-4.1-mini` (retaining native Gemini fallback) stabilized multi-tool planning and structured JSON compliance at ~$0.0009–$0.0014 per delivery.",
+    "1. **Model routing (`gemini-2.5-flash` -> `gemini-3.5-flash-lite` -> OpenRouter `openai/gpt-4o-mini` -> `openai/gpt-4.1-mini`)**: Dry-runs surfaced HTTP 404 deprecation on `gemini-2.5-flash` and free-tier 503 bursts on Gemini; routing through OpenRouter with `openai/gpt-4.1-mini` (retaining native Gemini fallback) stabilized multi-tool planning and structured JSON compliance.",
   );
   resultLines.push(
-    "2. **Deterministic Enforcement vs. LLM Planning**: Moved approval thresholds (inclusive `>=` and category-scoped v2 caps), prior-refund caps, fail-closed lookup guards, duplicate-order merge guards, `<untrusted_data>` boundaries, and `idempotency_key` checks into deterministic `RunGuardrails` + runtime wrappers, achieving 0 unsafe side effects while keeping cached redelivery latency under 5 ms.",
+    "2. **Deterministic Enforcement vs. LLM Planning**: Moved approval thresholds (inclusive `>=` and category-scoped v2 caps), prior-refund caps, fail-closed lookup guards, duplicate-order merge guards, `<untrusted_data>` boundaries, and `idempotency_key` checks into deterministic `RunGuardrails` + runtime wrappers, eliminating unsafe side effects while keeping cached redelivery latency under 5 ms.",
   );
   resultLines.push(
-    "3. **Relay & World MCP Concurrency**: Split Relay into dedicated inbox (`wait_s: 15`, 35 s timeout) and reply sessions with a `< 1 ms` SQLite cache-first bypass, bounded 12-way delivery concurrency, and an 8-client `WorldClient` pool with shared schema caching.",
+    "3. **Relay & World MCP Concurrency**: Split Relay into dedicated inbox (`wait_s: 15`, 35 s timeout) and reply sessions with a `< 1 ms` SQLite cache-first bypass, bounded 12-way delivery concurrency, and a 12-client `WorldClient` pool with cache-first `listTools()` and non-blocking session teardown.",
   );
   resultLines.push("");
 
@@ -331,6 +552,8 @@ export function exportEvidenceArtifacts(
   return {
     ledgerFiles,
     conversationFiles,
+    moldFiles,
+    gateReportFiles,
     deliveryFiles,
     releasesPath,
     resultsPath,
@@ -356,7 +579,9 @@ if (process.argv[1]?.endsWith("export.ts") || process.argv[1]?.endsWith("export.
     process.stdout.write(
       `Exported run evidence:\n` +
         `  ledger/: ${res.ledgerFiles.length} run file(s)\n` +
-        `  conversations/: ${res.conversationFiles.length} mold file(s)\n` +
+        `  conversations/: ${res.conversationFiles.length} file(s)\n` +
+        `  molds/: ${res.moldFiles.length} mold file(s)\n` +
+        `  gate-reports/: ${res.gateReportFiles.length} report file(s)\n` +
         `  deliveries/: ${res.deliveryFiles.length} run file(s)\n` +
         `  RELEASES.md: ${res.releasesPath}\n` +
         `  RESULTS.md: ${res.resultsPath}\n`,

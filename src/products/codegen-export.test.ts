@@ -175,7 +175,8 @@ describe("Product Codegen, pass^k Holdout Gate & Evidence Exporter", () => {
 
     const out = exportEvidenceArtifacts(store, root);
     expect(out.ledgerFiles).toHaveLength(1);
-    expect(out.conversationFiles).toHaveLength(1);
+    expect(out.conversationFiles).toHaveLength(2);
+    expect(out.moldFiles).toHaveLength(1);
     expect(out.deliveryFiles).toHaveLength(1);
 
     const releasesMd = readFileSync(out.releasesPath, "utf8");
