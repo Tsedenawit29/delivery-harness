@@ -9,6 +9,7 @@
     "start": "node dist/index.js",
     "test": "vitest run",
     "report": "tsx src/ledger/report.ts",
+    "export-evidence": "tsx src/ledger/export.ts",
     "dry-run": "tsx scripts/friday-dry-run.ts"
   },
   "dependencies": {

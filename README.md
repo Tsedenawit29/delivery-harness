@@ -14,7 +14,7 @@ Verified Delivery Harness for **Sim Hours Factory contract v1** over the **Relay
 6. **Deployment & live HTTP shipping** (`src/deploy/deployer.ts`, `src/router/blueGreen.ts`): Ships each released `(product_id, version)` as an isolated running Node HTTP server (`GET /health`, `GET /release`, `POST /deliver`), probes `GET /health` before promotion, computes a deterministic `sha256:` `image_digest`, tracks `staging`/`live`/`draining`/`stopped` state in SQLite (`deployments`), retires old versions after blue-green cutover, and publishes `endpoints.health` + `webhook_url` when `PUBLIC_BASE_URL` (HTTPS) is set.
 7. **Traffic channel & multi-client runtime** (`src/apps/halden/`, `src/apps/generic/`, `src/contract/contractCheck.ts`):
    - **Halden Trail refund desk** (`src/apps/halden/`): Deterministic Rules R1–R12 in integer cents relative to `virtual_now`, sibling `{ order, lines }` + `open_dispute` parsing, approval deferral/webhook completion, and v2 holiday overrides.
-   - **Generic Mold-driven runtime** (`src/apps/generic/runtime.ts`): Handles any unknown client domain (including Friday's client scenario) and non-customer-message work (`schedule.<name>`) using `listTools()` schemas, Mold rules, and optional LLM action planning guarded by `RunGuardrails`.
+   - **Generic Mold-driven runtime** (`src/apps/generic/runtime.ts`): Handles any new client domain and non-customer-message work (`schedule.<name>`) using `listTools()` schemas, Mold rules, and optional LLM action planning guarded by `RunGuardrails`.
    - **Contract check handler** (`src/contract/contractCheck.ts`): Dedicated handler for `Contract check shop` verification runs.
 8. **Zero-downtime change orders** (`kind: "change"`): Stages v2 alongside live v1, updates `MoldSpec`, commits to the product repo, runs the holdout release gate, atomically promotes v2 in `BlueGreenRouter`, and calls `report_change_live`.
 9. **Guardrails** (`src/guardrails/guard.ts`): Enforces test-mode-only URLs, per-run spend budget caps, kill switches (`HARNESS_KILL_SWITCH=1` or SQLite), untrusted customer-text boundary wrapping (`<untrusted_data>`), deterministic `idempotency_key` requirements, and monetary approval-limit caps.
@@ -95,10 +95,34 @@ Sim Hours Relay (Streamable HTTP MCP)
    # or filter to a single run:
    npm run report -- --run <run_id>
    ```
+8. **Run the Unknown-Client End-to-End Dry-Run Simulator**:
+   ```bash
+   npm run dry-run
+   # or include real GitHub Organization publishing:
+   npm run dry-run -- --github
+   ```
+9. **Export Verifiable Evidence Artifacts (`ledger/`, `conversations/`, `deliveries/`, `RELEASES.md`, `RESULTS.md`)**:
+   ```bash
+   npm run export-evidence
+   ```
 
-## Credits
+## Registered Harnesses & Models
 
-Open-source tools, libraries, and specifications used in this project:
+| Stage | Harness ID | Model | Role |
+|---|---|---|---|
+| `discover` | `verified-delivery-harness:discovery` | `LLM_MODEL` (e.g. `gemini-3.5-flash-lite`) / `deterministic-local` | Multi-persona discovery & doc reader |
+| `plan` | `verified-delivery-harness:planner` | `LLM_MODEL` / `deterministic-local` | Mold persistence & issue creation |
+| `implement` | `verified-delivery-harness:builder` | `LLM_MODEL` / `deterministic-local` | Product codegen + Git/GitHub publishing |
+| `evaluate` | `verified-delivery-harness:holdout-examiner` | `EXAMINER_MODEL` (default `<LLM_MODEL>-examiner` / `deterministic-examiner-v1`) | Isolated holdout checks, `pass^3` trials & 5-mutant gate |
+| `deploy` | `verified-delivery-harness:blue-green-deployer` | `deterministic-router` | Per-version HTTP server, `/health` probe & atomic cutover |
+| `operate` | `verified-delivery-harness:generic-runtime` | `LLM_MODEL` + deterministic `RunGuardrails` | Live traffic execution |
+
+## Credits & Attribution
+
+### What We Built (Original Code)
+All files under `src/`, `scripts/`, `tests/`, `DESIGN.md`, and `CLAIMS.md` were authored specifically for this Verified Delivery Harness (Relay loop, Factory contract v1 handlers, Halden Trail R1–R12 deterministic engine, dynamic Mold discovery, standalone product app code generator, GitHub Org publisher, isolated Holdout Examiner with `pass^3` & mutation testing, per-version HTTP deployer, blue-green router, run guardrails, generic Mold runtime, and SQLite evidence exporter).
+
+### Open-Source Tools, Libraries & Specifications Reused
 
 - **Node.js (`node:sqlite`, `node:child_process`, `node:fs`)** — Runtime and built-in SQLite persistence layer.
 - **TypeScript** (`typescript`, `tsx`, `@types/node`) — Strict static typing and ESM execution.
