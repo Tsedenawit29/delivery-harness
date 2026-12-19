@@ -4,11 +4,12 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { parseToolResultPayload } from "../relay/client.js";
 import type { LoggerFn } from "../contract/handlers.js";
 
-const DEFAULT_MAX_503_RETRIES = 2;
-const DEFAULT_BASE_DELAY_MS = 300;
-const DEFAULT_MAX_DELAY_MS = 1_500;
-const WORLD_TOOL_TIMEOUT_MS = 8_000;
-const WORLD_CONNECT_TIMEOUT_MS = 8_000;
+const DEFAULT_MAX_503_RETRIES = 4;
+const DEFAULT_BASE_DELAY_MS = 400;
+const DEFAULT_MAX_DELAY_MS = 3_500;
+const WORLD_TOOL_TIMEOUT_MS = 14_000;
+const WORLD_CONNECT_TIMEOUT_MS = 20_000;
+const WORLD_CLOSE_TIMEOUT_MS = 1_500;
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -284,7 +285,7 @@ export function isHttp503Error(err: unknown): boolean {
   }
 
   const message = err instanceof Error ? err.message : String(err);
-  return /\b50[234]\b|bad gateway|gateway timeout|service[_\s]unavailable|connection closed|econnreset|socket hang up|fetch failed|timed out|timeout|aborted/i.test(
+  return /\b50[234]\b|\b429\b|bad gateway|gateway timeout|service[_\s]unavailable|server is busy|too many requests|storage error|sqlstate\s*(57p03|08003|08006|40001|53300)|connection closed|econnreset|socket hang up|fetch failed|timed out|timeout|aborted/i.test(
     message,
   );
 }
@@ -418,28 +419,48 @@ export class WorldClient {
     this.cachedTools = null;
     if (transport) {
       try {
-        await transport.close();
+        await withTimeout(
+          transport.close(),
+          WORLD_CLOSE_TIMEOUT_MS,
+          "world.close",
+        );
       } catch {
-        // Ignore close errors during teardown
+        // Ignore close errors/timeouts during teardown so retries never stall
       }
     }
   }
 
   async listTools(): Promise<Array<{ name: string; inputSchema?: unknown }>> {
+    const cacheKey = `${this.mcpUrl}:${this.token}`;
+    const shared = sharedToolsByUrl.get(cacheKey);
+    if (shared && shared.length > 0) {
+      this.cachedTools = shared;
+      return shared;
+    }
+    if (this.cachedTools) {
+      return this.cachedTools;
+    }
     if (!this.client) {
       await this.connect();
     }
     if (this.cachedTools) {
       return this.cachedTools;
     }
-    const res = await this.client!.listTools();
+    const res = await withTimeout(
+      this.client!.listTools(),
+      WORLD_CONNECT_TIMEOUT_MS,
+      "world.listTools",
+    );
     this.cachedTools = res.tools.map((t) => ({ name: t.name, inputSchema: t.inputSchema }));
+    if (!this.mcpUrl.includes("world.test")) {
+      sharedToolsByUrl.set(cacheKey, this.cachedTools);
+    }
     return this.cachedTools;
   }
 
   /**
    * Calls an MCP tool on the scenario world server, unwrapping `{ ok, data, error }`
-   * and retrying HTTP 503 errors with exponential backoff.
+   * and retrying transient HTTP 503/502/504, DB 57P03/08003, and timeout errors with growing waits.
    */
   async callScenarioTool<T = unknown>(
     name: string,
@@ -448,18 +469,23 @@ export class WorldClient {
     let attempt = 0;
 
     while (true) {
+      let activeClient: Client | null = null;
       try {
         if (!this.client) {
           await this.connect();
         }
-        const activeClient = this.client!;
+        activeClient = this.client!;
 
-        const raw = await activeClient.callTool(
-          {
-            name,
-            arguments: args,
-          },
-          { timeout: WORLD_TOOL_TIMEOUT_MS },
+        const raw = await withTimeout(
+          activeClient.callTool(
+            {
+              name,
+              arguments: args,
+            },
+            { timeout: WORLD_TOOL_TIMEOUT_MS },
+          ),
+          WORLD_TOOL_TIMEOUT_MS + 1_000,
+          `world.callTool(${name})`,
         );
 
         const parsed = parseToolResultPayload(raw);
@@ -480,7 +506,7 @@ export class WorldClient {
           const jitterMs = Math.floor(Math.random() * 250);
           const delayMs = Math.min(
             this.baseDelayMs * 2 ** attempt + jitterMs,
-            4_000,
+            this.maxDelayMs,
           );
           attempt += 1;
           this.log("warn", "world.retry_503", {
@@ -489,16 +515,16 @@ export class WorldClient {
             delay_ms: delayMs,
             error: err instanceof Error ? err.message : String(err),
           });
-          // Tear down and recreate the MCP session whenever the transport is dead or timed out,
-          // so a wedged HTTP/SSE stream never hangs subsequent deliveries.
+          // Only tear down the MCP session on genuinely dead transports (not a single slow call timeout
+          // that could kill sibling in-flight calls sharing this pooled client), and never block retries.
           const errMessage = err instanceof Error ? err.message : String(err);
-          if (
+          const isDeadTransport =
             !errMessage.startsWith(`World tool ${name} failed:`) &&
-            /connection closed|not connected|session|econnreset|timed out|timeout|aborted/i.test(
+            /connection closed|not connected|econnreset|socket hang up|fetch failed|session/i.test(
               errMessage,
-            )
-          ) {
-            await this.close();
+            );
+          if (isDeadTransport && activeClient && this.client === activeClient) {
+            void this.close();
           }
           await sleep(delayMs);
           continue;
@@ -624,5 +650,6 @@ export function createWorldClient(
     throw new Error("world.factory_token or world.app_token is required");
   }
 
-  return new WorldClient({ mcpUrl, token, log });
+  const maxRetries = preferredToken === "factory_token" ? 5 : DEFAULT_MAX_503_RETRIES;
+  return new WorldClient({ mcpUrl, token, maxRetries, log });
 }

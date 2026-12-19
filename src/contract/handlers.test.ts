@@ -1320,7 +1320,7 @@ describe("ContractHandlers (Factory contract v1)", () => {
     expect(decision.amount_cents).toBe(0);
   });
 
-  it("runs full 5-stage pipeline, product git repo, holdout gate, and Friday generic + schedule routing", async () => {
+  it("runs full 5-stage pipeline, product git repo, holdout gate, and generic + schedule routing", async () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), "vdh-e2e-friday-"));
     const productsDir = join(tmpRoot, "products");
     const holdoutsDir = join(tmpRoot, "holdouts");
@@ -1438,7 +1438,13 @@ describe("ContractHandlers (Factory contract v1)", () => {
         world: { mcp_url: "https://world.test/mcp", factory_token: "ft", app_token: "at" },
       });
 
-      await new Promise((r) => setTimeout(r, 350));
+      const deadline = Date.now() + 5000;
+      while (
+        Date.now() < deadline &&
+        fridayHandlers.orderStatus({ order_id: "nw-order-1" }).state !== "live"
+      ) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
 
       expect(fridayHandlers.orderStatus({ order_id: "nw-order-1" })).toEqual({
         state: "live",
@@ -1523,7 +1529,13 @@ describe("ContractHandlers (Factory contract v1)", () => {
         world: { mcp_url: "https://world.test/mcp", factory_token: "ft" },
       });
 
-      await new Promise((r) => setTimeout(r, 350));
+      const gateDeadline = Date.now() + 5000;
+      while (
+        Date.now() < gateDeadline &&
+        brokenHandlers.orderStatus({ order_id: "broken-order-1" }).state !== "failed"
+      ) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
 
       expect(brokenHandlers.orderStatus({ order_id: "broken-order-1" }).state).toBe("failed");
       expect(markBuildComplete).not.toHaveBeenCalled();

@@ -58,7 +58,7 @@ export interface HaldenDeliveryParams {
   worldClientFactory?: (world: WorldConfig, log: LoggerFn) => HaldenWorldClient;
 }
 
-const WORLD_POOL_SIZE = 8;
+const WORLD_POOL_SIZE = 12;
 
 interface PooledClientEntry {
   token: string;
@@ -128,8 +128,12 @@ export async function prewarmRunWorldClient(
   if (!token || typeof world.mcp_url !== "string" || !/^https?:\/\//i.test(world.mcp_url)) {
     return;
   }
-  // Reset any stale pool from an earlier phase/token so the first live delivery opens a fresh session.
+  // Keep an existing live pool intact when the app_token has not changed (e.g. mid-shift change orders),
+  // so active deliveries never lose their open MCP sessions during a v1 -> v2 cutover.
   const existing = worldClientPool.get(runId);
+  if (existing && existing.token === token && existing.clients.length > 0) {
+    return;
+  }
   if (existing) {
     worldClientPool.delete(runId);
     void Promise.allSettled(existing.clients.map((c) => c.close()));
