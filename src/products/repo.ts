@@ -1,11 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import type { MoldSpec } from "../discovery/mold.js";
 import type {
   HarnessStore,
   IssueRecord,
   IssueSource,
 } from "../storage/db.js";
+import { generateProductAppFiles } from "./codegen.js";
 import {
   GitHubProductPublisher,
   loadGitHubConfigFromEnv,
@@ -199,6 +201,26 @@ export class ProductHomeManager {
       ) + "\n",
       "utf8",
     );
+
+    if (
+      params.mold &&
+      typeof params.mold === "object" &&
+      "approval_policy" in params.mold &&
+      "escalation_policy" in params.mold &&
+      "rules" in params.mold
+    ) {
+      const generatedFiles = generateProductAppFiles({
+        mold: params.mold as MoldSpec,
+        orderId: params.orderId,
+        runId: params.runId,
+        issueId,
+      });
+      for (const [relPath, content] of Object.entries(generatedFiles)) {
+        const fullPath = join(repoPath, relPath);
+        mkdirSync(dirname(fullPath), { recursive: true });
+        writeFileSync(fullPath, content, "utf8");
+      }
+    }
 
     if (params.extraFiles) {
       for (const [relPath, content] of Object.entries(params.extraFiles)) {

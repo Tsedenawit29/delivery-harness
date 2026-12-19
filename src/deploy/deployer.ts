@@ -154,6 +154,27 @@ export class ReleaseDeploymentManager {
 
     const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const urlPath = (req.url ?? "/").split("?")[0];
+
+      if (req.method === "GET" && urlPath === "/") {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.statusCode = 200;
+        const rulesHtml = (params.mold?.rules ?? [])
+          .slice(0, 20)
+          .map((r) => `<li><strong>${r.id}</strong> [${r.category}]: ${r.summary.replace(/</g, "&lt;")}</li>`)
+          .join("");
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>${params.productId} v${params.version}</title></head>` +
+            `<body style="font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem">` +
+            `<h1>${params.mold?.client_name ?? params.productId} (v${params.version})</h1>` +
+            `<p><strong>Status:</strong> healthy · <strong>Digest:</strong> <code>${imageDigest.slice(0, 24)}...</code>` +
+            `${params.repoUrl ? ` · <a href="${params.repoUrl}">GitHub Repo</a>` : ""}</p>` +
+            `<h2>Active Rules (${params.mold?.rules.length ?? 0})</h2><ul>${rulesHtml || "<li>Active</li>"}</ul>` +
+            `<p>Endpoints: <a href="/health">/health</a> · <a href="/release">/release</a> · <code>POST /deliver</code></p>` +
+            `</body></html>`,
+        );
+        return;
+      }
+
       res.setHeader("Content-Type", "application/json");
 
       if (req.method === "GET" && urlPath === "/health") {

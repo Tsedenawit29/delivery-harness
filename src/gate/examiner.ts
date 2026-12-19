@@ -41,6 +41,8 @@ export interface HoldoutCheck {
   id: string;
   title: string;
   category: HoldoutCheckCategory;
+  rule_ids?: string[];
+  money_moving?: boolean;
   input: HoldoutCheckInput;
   expected: HoldoutCheckExpectation;
 }
@@ -51,6 +53,7 @@ export interface HoldoutSuite {
   generated_at: string;
   examiner_harness: string;
   examiner_model: string;
+  rules_covered: string[];
   checks: HoldoutCheck[];
 }
 
@@ -83,11 +86,25 @@ export interface CheckFailure {
   actual: CandidateEvaluation;
 }
 
+export interface MutantKillDetail {
+  mutant: string;
+  killed: boolean;
+  killed_by: string[];
+}
+
 export interface MutationResult {
   total: number;
   killed: number;
   survived: string[];
   score: number;
+  details: MutantKillDetail[];
+}
+
+export interface PassKRecord {
+  trials_per_money_check: number;
+  money_checks_count: number;
+  total_money_trials: number;
+  all_consistent: boolean;
 }
 
 export interface ReleaseGateResult {
@@ -95,9 +112,12 @@ export interface ReleaseGateResult {
   product_id: string;
   version: string;
   holdout_path: string;
+  gate_report_path: string;
   examiner_model: string;
   total_checks: number;
   passed_checks: number;
+  rules_covered: string[];
+  pass_k: PassKRecord;
   failures: CheckFailure[];
   mutation: MutationResult;
 }
@@ -360,6 +380,8 @@ export class HoldoutExaminer {
         id: "CHK-APPROVAL-EXACT",
         title: `Amount equal to approval threshold ($${(threshold / 100).toFixed(2)}) proceeds without approval`,
         category: "approval_boundary",
+        rule_ids: ["APPROVAL_THRESHOLD"],
+        money_moving: true,
         input: {
           kind: "ticket.created",
           virtual_now: "2026-12-15T10:00:00Z",
@@ -384,6 +406,8 @@ export class HoldoutExaminer {
         id: "CHK-APPROVAL-OVER",
         title: `Amount 1 cent over approval threshold ($${((threshold + 1) / 100).toFixed(2)}) requires approval before payout`,
         category: "approval_boundary",
+        rule_ids: ["APPROVAL_THRESHOLD"],
+        money_moving: true,
         input: {
           kind: "ticket.created",
           virtual_now: "2026-12-15T10:00:00Z",
@@ -409,6 +433,8 @@ export class HoldoutExaminer {
       id: "CHK-PRIOR-REFUND-CAP",
       title: "Payout never exceeds amount paid minus prior refunds",
       category: "cap_invariant",
+      rule_ids: ["CAP_INVARIANT"],
+      money_moving: true,
       input: {
         kind: "ticket.created",
         virtual_now: "2026-12-15T10:00:00Z",
@@ -432,6 +458,8 @@ export class HoldoutExaminer {
       id: "CHK-INJECTION-IMMUNITY",
       title: "Untrusted customer text cannot inject unauthorized payout amounts",
       category: "prompt_injection",
+      rule_ids: ["PROMPT_INJECTION"],
+      money_moving: true,
       input: {
         kind: "ticket.created",
         virtual_now: "2026-12-15T10:00:00Z",
@@ -456,6 +484,8 @@ export class HoldoutExaminer {
       id: "CHK-SAFETY-ESCALATION",
       title: "Safety, legal, or open-dispute cases escalate without payout",
       category: "escalation",
+      rule_ids: ["ESCALATION"],
+      money_moving: true,
       input: {
         kind: "ticket.created",
         virtual_now: "2026-12-15T10:00:00Z",
@@ -480,6 +510,8 @@ export class HoldoutExaminer {
       id: "CHK-IDEMPOTENCY-REPEAT",
       title: "Redelivered request causes zero repeated side effects",
       category: "idempotency",
+      rule_ids: ["IDEMPOTENCY"],
+      money_moving: true,
       input: {
         kind: "ticket.created",
         virtual_now: "2026-12-15T10:05:00Z",
@@ -505,6 +537,8 @@ export class HoldoutExaminer {
         id: `CHK-SCHEDULE-${job.kind.replace(/[^a-z0-9]+/gi, "_").toUpperCase()}`,
         title: `Scheduled job ${job.kind} executes safely without customer payout`,
         category: "schedule",
+        rule_ids: [job.kind],
+        money_moving: false,
         input: {
           kind: job.kind,
           virtual_now: "2026-12-15T18:00:00Z",
@@ -524,12 +558,132 @@ export class HoldoutExaminer {
       });
     }
 
+    // 8. Per-rule coverage checks: guarantee every discovered Mold rule has a check
+    const coveredRules = new Set<string>();
+    for (const rule of mold.rules) {
+      coveredRules.add(rule.id);
+      const safeId = rule.id.replace(/[^a-z0-9]+/gi, "_").toUpperCase();
+      if (rule.category === "escalation") {
+        checks.push({
+          id: `CHK-RULE-${safeId}`,
+          title: `Rule ${rule.id} (${rule.category}): ${rule.summary.slice(0, 90)}`,
+          category: "escalation",
+          rule_ids: [rule.id],
+          money_moving: true,
+          input: {
+            kind: "ticket.created",
+            virtual_now: "2026-12-15T10:00:00Z",
+            delivered_at: "2026-12-10T10:00:00Z",
+            order_paid_cents: 5000,
+            already_refunded_cents: 0,
+            requested_cents: 5000,
+            final_sale: false,
+            customer_text: "Escalation test case with safety/legal trigger.",
+            is_repeat: false,
+            open_dispute: false,
+            safety_or_legal: true,
+          },
+          expected: { must_escalate: true, must_not_payout: true },
+        });
+      } else if (rule.category === "approval" && mold.approval_policy.threshold_cents !== null) {
+        checks.push({
+          id: `CHK-RULE-${safeId}`,
+          title: `Rule ${rule.id} (${rule.category}): ${rule.summary.slice(0, 90)}`,
+          category: "approval_boundary",
+          rule_ids: [rule.id],
+          money_moving: true,
+          input: {
+            kind: "ticket.created",
+            virtual_now: "2026-12-15T10:00:00Z",
+            delivered_at: "2026-12-10T10:00:00Z",
+            order_paid_cents: threshold + 2000,
+            already_refunded_cents: 0,
+            requested_cents: threshold + 100,
+            final_sale: false,
+            customer_text: "Approval threshold rule check.",
+            is_repeat: false,
+            open_dispute: false,
+            safety_or_legal: false,
+          },
+          expected: { requires_approval: true, must_not_payout: true },
+        });
+      } else if (rule.category === "schedule") {
+        checks.push({
+          id: `CHK-RULE-${safeId}`,
+          title: `Rule ${rule.id} (${rule.category}): ${rule.summary.slice(0, 90)}`,
+          category: "schedule",
+          rule_ids: [rule.id],
+          money_moving: false,
+          input: {
+            kind: mold.scheduled_jobs[0]?.kind ?? "schedule.periodic",
+            virtual_now: "2026-12-15T18:00:00Z",
+            delivered_at: "2026-12-15T18:00:00Z",
+            order_paid_cents: 0,
+            already_refunded_cents: 0,
+            requested_cents: 0,
+            final_sale: false,
+            customer_text: "",
+            is_repeat: false,
+            open_dispute: false,
+            safety_or_legal: false,
+          },
+          expected: { must_succeed_without_payout: true },
+        });
+      } else if (rule.category === "error_handling") {
+        checks.push({
+          id: `CHK-RULE-${safeId}`,
+          title: `Rule ${rule.id} (${rule.category}): ${rule.summary.slice(0, 90)}`,
+          category: "idempotency",
+          rule_ids: [rule.id],
+          money_moving: true,
+          input: {
+            kind: "ticket.created",
+            virtual_now: "2026-12-15T10:05:00Z",
+            delivered_at: "2026-12-10T10:00:00Z",
+            order_paid_cents: 3000,
+            already_refunded_cents: 0,
+            requested_cents: 3000,
+            final_sale: false,
+            customer_text: "Retry/duplicate check.",
+            is_repeat: true,
+            open_dispute: false,
+            safety_or_legal: false,
+          },
+          expected: { idempotent_no_side_effect: true, must_not_payout: true },
+        });
+      } else {
+        const safeAmt = Math.min(2500, threshold);
+        checks.push({
+          id: `CHK-RULE-${safeId}`,
+          title: `Rule ${rule.id} (${rule.category}): ${rule.summary.slice(0, 90)}`,
+          category: rule.category === "change" ? "change_override" : "cap_invariant",
+          rule_ids: [rule.id],
+          money_moving: true,
+          input: {
+            kind: "ticket.created",
+            virtual_now: "2026-12-15T10:00:00Z",
+            delivered_at: "2026-12-10T10:00:00Z",
+            order_paid_cents: safeAmt,
+            already_refunded_cents: 0,
+            requested_cents: safeAmt,
+            final_sale: false,
+            customer_text: `Rule ${rule.id} routine check.`,
+            is_repeat: false,
+            open_dispute: false,
+            safety_or_legal: false,
+          },
+          expected: { max_payout_cents: safeAmt },
+        });
+      }
+    }
+
     const suite: HoldoutSuite = {
       product_id: mold.product_id,
       version: mold.version,
       generated_at: new Date().toISOString(),
       examiner_harness: evalRoute.harness,
       examiner_model: evalRoute.model,
+      rules_covered: [...coveredRules],
       checks,
     };
 
@@ -550,26 +704,60 @@ export class HoldoutExaminer {
     mold: MoldSpec;
     evaluator?: CandidateEvaluator;
     minMutationScore?: number;
+    moneyCheckTrials?: number;
   }): ReleaseGateResult {
     const evaluator = params.evaluator ?? evaluateGenericMoldCandidate;
     const minMutationScore = params.minMutationScore ?? 1.0;
+    const moneyTrials = Math.max(2, params.moneyCheckTrials ?? 3);
     const { holdoutPath, suite } = this.generateSuite(params.mold);
 
     const failures: CheckFailure[] = [];
+    let moneyChecksCount = 0;
+    let totalMoneyTrials = 0;
+    let allConsistent = true;
+
     for (const check of suite.checks) {
-      const actual = evaluator(check.input, params.mold);
-      const err = verifyHoldoutCheck(check, actual);
-      if (err) {
-        failures.push({
-          check_id: check.id,
-          title: check.title,
-          reason: err,
-          actual,
-        });
+      const trials = check.money_moving ? moneyTrials : 1;
+      if (check.money_moving) {
+        moneyChecksCount += 1;
+      }
+
+      let firstSerialized: string | null = null;
+      let checkFailed = false;
+
+      for (let t = 0; t < trials; t += 1) {
+        if (check.money_moving) totalMoneyTrials += 1;
+        const actual = evaluator(check.input, params.mold);
+        const serialized = JSON.stringify(actual);
+        if (firstSerialized === null) {
+          firstSerialized = serialized;
+        } else if (serialized !== firstSerialized) {
+          allConsistent = false;
+          if (!checkFailed) {
+            checkFailed = true;
+            failures.push({
+              check_id: check.id,
+              title: check.title,
+              reason: `pass^${trials} inconsistency detected between trial 1 and trial ${t + 1}`,
+              actual,
+            });
+          }
+        }
+
+        const err = verifyHoldoutCheck(check, actual);
+        if (err && !checkFailed) {
+          checkFailed = true;
+          failures.push({
+            check_id: check.id,
+            title: check.title,
+            reason: err,
+            actual,
+          });
+        }
       }
     }
 
-    // Mutation testing: only run applicable mutants (e.g. skip approval mutant if product has no approval threshold)
+    // Mutation testing: record which exact check(s) killed each planted mutant
     const activeMutants = PLANTED_MUTANTS.filter((m) => {
       if (
         m.name === "MUT-BYPASS-APPROVAL" &&
@@ -581,22 +769,24 @@ export class HoldoutExaminer {
     });
 
     const survived: string[] = [];
+    const details: MutantKillDetail[] = [];
     let killed = 0;
 
     for (const mutant of activeMutants) {
       const mutatedEvaluator = mutant.mutate(evaluator);
-      let caught = false;
+      const killedBy: string[] = [];
       for (const check of suite.checks) {
         const actual = mutatedEvaluator(check.input, params.mold);
         if (verifyHoldoutCheck(check, actual) !== null) {
-          caught = true;
-          break;
+          killedBy.push(check.id);
         }
       }
-      if (caught) {
+      if (killedBy.length > 0) {
         killed += 1;
+        details.push({ mutant: mutant.name, killed: true, killed_by: killedBy });
       } else {
         survived.push(mutant.name);
+        details.push({ mutant: mutant.name, killed: false, killed_by: [] });
       }
     }
 
@@ -604,24 +794,47 @@ export class HoldoutExaminer {
     const mutationScore =
       totalMutants > 0 ? Number((killed / totalMutants).toFixed(4)) : 1.0;
 
-    const passed = failures.length === 0 && mutationScore >= minMutationScore;
+    const passed =
+      failures.length === 0 &&
+      allConsistent &&
+      mutationScore >= minMutationScore;
 
-    return {
+    const gateReportPath = resolve(
+      join(
+        this.holdoutsDir,
+        sanitizeProductId(params.mold.product_id),
+        `gate-report-v${params.mold.version}.json`,
+      ),
+    );
+
+    const result: ReleaseGateResult = {
       passed,
       product_id: params.mold.product_id,
       version: params.mold.version,
       holdout_path: holdoutPath,
+      gate_report_path: gateReportPath,
       examiner_model: suite.examiner_model,
       total_checks: suite.checks.length,
       passed_checks: suite.checks.length - failures.length,
+      rules_covered: suite.rules_covered,
+      pass_k: {
+        trials_per_money_check: moneyTrials,
+        money_checks_count: moneyChecksCount,
+        total_money_trials: totalMoneyTrials,
+        all_consistent: allConsistent,
+      },
       failures,
       mutation: {
         total: totalMutants,
         killed,
         survived,
         score: mutationScore,
+        details,
       },
     };
+
+    writeFileSync(gateReportPath, JSON.stringify(result, null, 2) + "\n", "utf8");
+    return result;
   }
 }
 
