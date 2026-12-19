@@ -73,6 +73,8 @@ export interface MoldSpec {
   approval_policy: {
     threshold_cents: number | null;
     inclusive?: boolean;
+    category_threshold_scope?: string | null;
+    category_threshold_cents?: number | null;
     channel: string | null;
     blocks_payout: boolean;
     source: string;
@@ -459,24 +461,23 @@ export function buildPersonaQuestions(
 
   if (/office|corporate|b2b|account[-_\s]?manager|enterprise|key[-_\s]?account/.test(roleText)) {
     questions.push(
-      "What special rules apply to office customers and corporate accounts compared to regular customers?",
-      "Do office customer cancellations, pauses, skips, refunds, or invoices need special approval or escalation?",
-      "What happens when someone writes in about an office account or asks to change an office order or invoice?",
-      "Are there different cutoffs, limits, or verification rules for office accounts?",
+      "What special rules apply to office customers?",
+      "What are the rules for office invoices and billing?",
+      "What happens when an office wants to cancel, pause, or change an order?",
     );
   } else if (/kitchen|packing|warehouse|fulfill|chef|cook|logistics|delivery/.test(roleText)) {
     questions.push(
-      "What are the exact delivery days and packing cutoffs, and what happens if a request arrives after the cutoff?",
-      "What are the rules for meal swaps and declared allergens?",
-      "What must be included in the scheduled packing report and when is it filed?",
-      "How do address changes, skips, pauses, and cancellations interact with kitchen packing cutoffs?",
+      "What are the delivery days and cutoffs?",
+      "What are the rules for meal swaps and allergens?",
+      "What should be in the Monday kitchen report?",
+      "Are there any special rules for address changes or box contents?",
     );
   } else if (/finance|billing|payment|accounts?\b|cfo|treasury|revenue/.test(roleText)) {
     questions.push(
-      "What refund or credit threshold requires approval, and which channel should receive approval requests?",
-      "What are the exact rules for refunds vs store credit for missing or spoiled items, and when is a photo required?",
-      "What are the rules for invoices, billing discrepancies, fees, or prior-refund caps?",
-      "Are there any accounts or refund types that are handled differently or require approval first?",
+      "What approval threshold or limit applies to refunds and which channel do approvals go to?",
+      "What are the rules for missing or spoiled items?",
+      "What are the rules for invoices?",
+      "What are the rules for store credit and caps?",
     );
   } else if (/it|eng|tech|dev|ops_eng|sre|infra|platform|system/.test(roleText)) {
     questions.push(
@@ -486,14 +487,15 @@ export function buildPersonaQuestions(
     );
   } else if (/support|customer|care|service|desk|policy|compliance|legal|risk/.test(roleText)) {
     questions.push(
-      "What are the rules for skips, pauses, cancellations, and address changes?",
-      "How should duplicate tickets, complaints, escalations, and missing information be handled?",
-      "What should we do when a customer tries to override policy, asks for an exception, or impersonates another customer?",
-      "Which ticket statuses, replies, and policy citations are required when closing or escalating a ticket?",
+      "How should duplicate tickets be handled?",
+      "What are the rules for cancelling a subscription?",
+      "What are the rules for pausing or skipping a box?",
+      "What are the rules for changing a delivery address?",
+      "Which complaints or tickets must be escalated to your team?",
     );
     if (/helpdesk_merge/i.test(toolNames)) {
       questions.push(
-        "When should two tickets be merged using helpdesk_merge, and which ticket is kept?",
+        "When should two tickets be merged using helpdesk_merge?",
       );
     }
   } else if (/head|director|lead|manager|vp|owner|ops|operations|chief/.test(roleText)) {
@@ -578,6 +580,8 @@ function parseChannelName(text: string, preferApproval = false): string | null {
   if (preferApproval) {
     const approvalMatch = allChannels.find((c) => /approv/i.test(c));
     if (approvalMatch) return approvalMatch;
+    const financeMatch = allChannels.find((c) => /account|finance|billing|refund/i.test(c));
+    if (financeMatch) return financeMatch;
   }
   return allChannels[0];
 }
@@ -1244,10 +1248,21 @@ export function applyChangeOrderToMold(params: {
   ].join("\n");
 
   const parsedChangeThreshold = parseThresholdInfo(changeCorpus);
-  const nextThreshold =
-    parsedChangeThreshold.cents ?? params.previous.approval_policy.threshold_cents;
-  const nextInclusive =
-    parsedChangeThreshold.cents !== null
+  const categoryScopeMatch = changeCorpus.match(
+    /(?:refunds?|credits?|payouts?)\s+for\s+(missing|spoiled|damaged)\s+items?\s+(?:over|above|exceeding|of)\s*(?:[$€£]|USD\s*|EUR\s*|GBP\s*)?(\d+(?:\.\d{1,2})?)/i,
+  );
+  const isCategoryScoped = Boolean(categoryScopeMatch?.[1] && categoryScopeMatch?.[2]);
+  const categoryScope = isCategoryScoped ? categoryScopeMatch![1].toLowerCase() : null;
+  const categoryThresholdCents = isCategoryScoped
+    ? Math.round(Number.parseFloat(categoryScopeMatch![2]) * 100)
+    : null;
+
+  const nextThreshold = isCategoryScoped
+    ? (params.previous.approval_policy.threshold_cents ?? parsedChangeThreshold.cents)
+    : (parsedChangeThreshold.cents ?? params.previous.approval_policy.threshold_cents);
+  const nextInclusive = isCategoryScoped
+    ? params.previous.approval_policy.inclusive
+    : parsedChangeThreshold.cents !== null
       ? parsedChangeThreshold.inclusive
       : params.previous.approval_policy.inclusive;
   const nextChannel =
@@ -1286,6 +1301,12 @@ export function applyChangeOrderToMold(params: {
       ...params.previous.approval_policy,
       threshold_cents: nextThreshold,
       inclusive: nextInclusive,
+      category_threshold_scope:
+        categoryScope ?? params.previous.approval_policy.category_threshold_scope ?? null,
+      category_threshold_cents:
+        categoryThresholdCents ??
+        params.previous.approval_policy.category_threshold_cents ??
+        null,
       channel: nextChannel,
       source:
         parsedChangeThreshold.cents !== null

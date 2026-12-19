@@ -137,13 +137,17 @@ export const WebhookInputSchema = z
   .object({
     webhook_id: z.string().min(1).optional(),
     event_id: z.string().min(1).optional(),
+    delivery_id: z.string().min(1).optional(),
+    message_id: z.string().min(1).optional(),
     id: z.string().min(1).optional(),
     event_type: z.string().min(1).optional(),
     type: z.string().min(1).optional(),
     event: z.string().min(1).optional(),
+    topic: z.string().min(1).optional(),
     order_id: z.string().min(1).optional(),
     data: z.record(z.string(), z.unknown()).optional(),
     payload: z.record(z.string(), z.unknown()).optional(),
+    body: z.record(z.string(), z.unknown()).optional(),
   })
   .passthrough();
 
@@ -739,13 +743,43 @@ export class ContractHandlers {
   webhook(rawInput: unknown): WebhookResponse {
     const input = WebhookInputSchema.parse(rawInput);
 
-    const webhookId = input.webhook_id ?? input.event_id ?? input.id;
+    const nested = (input.data ?? input.payload ?? input.body ?? {}) as Record<string, unknown>;
+    const webhookId =
+      input.webhook_id ??
+      input.event_id ??
+      input.id ??
+      input.delivery_id ??
+      input.message_id ??
+      (typeof nested.webhook_id === "string" ? nested.webhook_id : undefined) ??
+      (typeof nested.event_id === "string" ? nested.event_id : undefined) ??
+      (typeof nested.id === "string" ? nested.id : undefined) ??
+      (typeof nested.approval_id === "string" ? `approval:${nested.approval_id}` : undefined);
     if (!webhookId) {
       throw new Error("webhook_id or event_id is required");
     }
 
-    const eventId = input.event_id ?? input.id ?? null;
-    const eventType = input.event_type ?? input.type ?? input.event ?? "unknown";
+    const eventId =
+      input.event_id ??
+      input.id ??
+      (typeof nested.event_id === "string" ? nested.event_id : null);
+    const eventType =
+      input.event_type ??
+      input.type ??
+      input.event ??
+      input.topic ??
+      (typeof nested.event_type === "string" ? nested.event_type : undefined) ??
+      (typeof nested.type === "string" ? nested.type : undefined) ??
+      (typeof nested.event === "string" ? nested.event : undefined) ??
+      (nested.approval_id || nested.approval || input.approval_id
+        ? "approval.decided"
+        : "unknown");
+
+    this.log("info", "webhook.received_raw", {
+      webhook_id: webhookId,
+      event_type: eventType,
+      keys: Object.keys(input),
+      nested_keys: Object.keys(nested),
+    });
 
     const recorded = this.store.recordWebhook(webhookId, eventId, eventType, input);
     if (!recorded) {
@@ -1525,19 +1559,36 @@ export class ContractHandlers {
 
     switch (eventType) {
       case "approval.decided": {
-        const dataRec = (input.data ?? input.payload ?? {}) as Record<string, unknown>;
+        const dataRec = (input.data ?? input.payload ?? input.body ?? {}) as Record<string, unknown>;
+        const approvalObj =
+          dataRec.approval && typeof dataRec.approval === "object"
+            ? (dataRec.approval as Record<string, unknown>)
+            : input.approval && typeof input.approval === "object"
+              ? (input.approval as Record<string, unknown>)
+              : {};
         const approvalId =
           typeof dataRec.approval_id === "string"
             ? dataRec.approval_id
-            : typeof input.approval_id === "string"
-              ? input.approval_id
-              : undefined;
+            : typeof approvalObj.id === "string"
+              ? approvalObj.id
+              : typeof input.approval_id === "string"
+                ? input.approval_id
+                : undefined;
+        const subjectText =
+          typeof dataRec.subject === "string"
+            ? dataRec.subject
+            : typeof approvalObj.subject === "string"
+              ? approvalObj.subject
+              : "";
+        const subjectTicketMatch = subjectText.match(/\b([A-Z]{2,4}-\d+)\b/);
         const ticketId =
           typeof dataRec.ticket_id === "string"
             ? dataRec.ticket_id
-            : typeof input.ticket_id === "string"
-              ? input.ticket_id
-              : undefined;
+            : typeof approvalObj.ticket_id === "string"
+              ? approvalObj.ticket_id
+              : typeof input.ticket_id === "string"
+                ? input.ticket_id
+                : subjectTicketMatch?.[1];
         const runId =
           typeof dataRec.run_id === "string"
             ? dataRec.run_id
@@ -1547,13 +1598,18 @@ export class ContractHandlers {
         const decisionStr =
           typeof dataRec.decision === "string"
             ? dataRec.decision.toLowerCase()
-            : typeof dataRec.status === "string"
-              ? dataRec.status.toLowerCase()
-              : typeof input.decision === "string"
-                ? input.decision.toLowerCase()
-                : "";
+            : typeof approvalObj.decision === "string"
+              ? approvalObj.decision.toLowerCase()
+              : typeof dataRec.status === "string"
+                ? dataRec.status.toLowerCase()
+                : typeof approvalObj.status === "string"
+                  ? approvalObj.status.toLowerCase()
+                  : typeof input.decision === "string"
+                    ? input.decision.toLowerCase()
+                    : "";
         const approved =
           dataRec.approved === true ||
+          approvalObj.approved === true ||
           input.approved === true ||
           decisionStr === "approved" ||
           decisionStr === "approve";
@@ -1568,13 +1624,16 @@ export class ContractHandlers {
         if (orderId) {
           this.store.updateOrderStatus(orderId, "live", "approved");
         }
-        if (approvalId || ticketId) {
+        if (approvalId || ticketId || orderId) {
           const pendingRecord =
             (approvalId
               ? this.store.getPendingApproval(approvalId)
               : undefined) ??
             (ticketId
               ? this.store.getPendingApproval(ticketId)
+              : undefined) ??
+            (orderId
+              ? this.store.getPendingApproval(orderId)
               : undefined);
           let isGenericPending = false;
           if (pendingRecord) {

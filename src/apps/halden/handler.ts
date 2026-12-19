@@ -58,7 +58,7 @@ export interface HaldenDeliveryParams {
   worldClientFactory?: (world: WorldConfig, log: LoggerFn) => HaldenWorldClient;
 }
 
-const WORLD_POOL_SIZE = 4;
+const WORLD_POOL_SIZE = 8;
 
 interface PooledClientEntry {
   token: string;
@@ -128,19 +128,17 @@ export async function prewarmRunWorldClient(
   if (!token || typeof world.mcp_url !== "string" || !/^https?:\/\//i.test(world.mcp_url)) {
     return;
   }
+  // Reset any stale pool from an earlier phase/token so the first live delivery opens a fresh session.
   const existing = worldClientPool.get(runId);
-  if (existing && existing.token === token) {
-    return;
+  if (existing) {
+    worldClientPool.delete(runId);
+    void Promise.allSettled(existing.clients.map((c) => c.close()));
   }
   const clients: HaldenWorldClient[] = [];
   for (let i = 0; i < WORLD_POOL_SIZE; i += 1) {
     clients.push(createWorldClient(world, "app_token", log));
   }
-  await clients[0].listTools();
   worldClientPool.set(runId, { token, clients, nextIdx: 0 });
-  if (existing) {
-    void Promise.allSettled(existing.clients.map((c) => c.close()));
-  }
 }
 
 export async function getOrCreateRunWorldClient(

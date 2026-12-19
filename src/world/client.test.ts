@@ -11,6 +11,7 @@ describe("WorldClient", () => {
     expect(isHttp503Error(new Error("HTTP 503 Service Unavailable"))).toBe(true);
     expect(isHttp503Error(new Error("Error POSTing to endpoint: 502 Bad Gateway"))).toBe(true);
     expect(isHttp503Error(new Error("Connection closed"))).toBe(true);
+    expect(isHttp503Error(new Error("Request timed out"))).toBe(true);
     expect(isHttp503Error(new Error("HTTP 404 Not Found"))).toBe(false);
   });
 
@@ -64,7 +65,7 @@ describe("WorldClient", () => {
           question: "What are the rules?",
         },
       },
-      { timeout: 22_000 },
+      { timeout: 8_000 },
     );
     expect(result).toEqual({
       persona_id: "persona_rosa_1",
@@ -101,7 +102,7 @@ describe("WorldClient", () => {
           },
         },
       },
-      { timeout: 22_000 },
+      { timeout: 8_000 },
     );
   });
 
@@ -127,7 +128,7 @@ describe("WorldClient", () => {
           version: "2.0.0",
         },
       },
-      { timeout: 22_000 },
+      { timeout: 8_000 },
     );
   });
 

@@ -666,7 +666,12 @@ export class HarnessStore {
        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
        ON CONFLICT(ticket_id) DO UPDATE SET
          approval_id = COALESCE(excluded.approval_id, pending_approvals.approval_id),
+         order_id = excluded.order_id,
+         line_id = excluded.line_id,
+         amount_cents = excluded.amount_cents,
          decision_json = excluded.decision_json,
+         status = 'pending',
+         created_at = excluded.created_at,
          updated_at = excluded.updated_at`,
     );
     stmt.run(
@@ -685,10 +690,11 @@ export class HarnessStore {
     const stmt = this.db.prepare(
       `SELECT ticket_id, approval_id, order_id, line_id, amount_cents, decision_json, status, created_at, updated_at
        FROM pending_approvals
-       WHERE ticket_id = ? OR approval_id = ?
+       WHERE ticket_id = ? OR approval_id = ? OR order_id = ?
+       ORDER BY updated_at DESC
        LIMIT 1`,
     );
-    return stmt.get(ticketOrApprovalId, ticketOrApprovalId) as
+    return stmt.get(ticketOrApprovalId, ticketOrApprovalId, ticketOrApprovalId) as
       | PendingApprovalRecord
       | undefined;
   }

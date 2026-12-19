@@ -5,7 +5,7 @@ export const MAX_REPLY_BYTES = 64 * 1024; // 64 KiB
 const DEFAULT_WAIT_S = 20;
 const INITIAL_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
-const DEFAULT_MAX_CONCURRENT_DELIVERIES = 6;
+const DEFAULT_MAX_CONCURRENT_DELIVERIES = 12;
 
 function isTransientRelayError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -564,8 +564,18 @@ export class RelayClient {
         };
 
       case "webhook": {
-        const payload = item.payload ?? item.body ?? item.params ?? item.arguments ?? item;
-        return this.handlers.webhook(payload);
+        const rawPayload = item.payload ?? item.body ?? item.params ?? item.arguments ?? item;
+        const enriched =
+          rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload)
+            ? {
+                message_id: item.message_id,
+                ...(typeof item.run_id === "string" ? { run_id: item.run_id } : {}),
+                ...(typeof item.event === "string" ? { event: item.event } : {}),
+                ...(typeof item.event_type === "string" ? { event_type: item.event_type } : {}),
+                ...(rawPayload as Record<string, unknown>),
+              }
+            : { message_id: item.message_id, payload: rawPayload };
+        return this.handlers.webhook(enriched);
       }
 
       case "call": {
@@ -584,13 +594,18 @@ export class RelayClient {
               typeof item.deadline_ms === "number" && Number.isFinite(item.deadline_ms)
                 ? item.deadline_ms
                 : undefined;
-            return await this.deliverLimiter.run(() =>
-              this.handlers.deliver(
+            return await this.deliverLimiter.run(() => {
+              if (deadlineMs && Date.now() > deadlineMs - 2_000) {
+                throw new Error(
+                  `Skipped delivery ${item.message_id}: deadline already expired while queued`,
+                );
+              }
+              return this.handlers.deliver(
                 args,
                 typeof item.run_id === "string" ? item.run_id : undefined,
                 deadlineMs,
-              ),
-            );
+              );
+            });
           }
           case "webhook":
             return this.handlers.webhook(args);

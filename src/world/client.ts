@@ -4,9 +4,29 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { parseToolResultPayload } from "../relay/client.js";
 import type { LoggerFn } from "../contract/handlers.js";
 
-const DEFAULT_MAX_503_RETRIES = 5;
-const DEFAULT_BASE_DELAY_MS = 500;
-const DEFAULT_MAX_DELAY_MS = 16_000;
+const DEFAULT_MAX_503_RETRIES = 2;
+const DEFAULT_BASE_DELAY_MS = 300;
+const DEFAULT_MAX_DELAY_MS = 1_500;
+const WORLD_TOOL_TIMEOUT_MS = 8_000;
+const WORLD_CONNECT_TIMEOUT_MS = 8_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 export type WorldTokenKind = "factory_token" | "app_token";
 
@@ -264,7 +284,7 @@ export function isHttp503Error(err: unknown): boolean {
   }
 
   const message = err instanceof Error ? err.message : String(err);
-  return /\b50[234]\b|bad gateway|gateway timeout|service[_\s]unavailable|connection closed|econnreset|socket hang up|fetch failed/i.test(
+  return /\b50[234]\b|bad gateway|gateway timeout|service[_\s]unavailable|connection closed|econnreset|socket hang up|fetch failed|timed out|timeout|aborted/i.test(
     message,
   );
 }
@@ -317,13 +337,21 @@ export class WorldClient {
         version: "0.1.0",
       });
 
-      await client.connect(transport);
+      await withTimeout(
+        client.connect(transport),
+        WORLD_CONNECT_TIMEOUT_MS,
+        "world.connect",
+      );
       this.transport = transport;
       this.client = client;
 
       this.log("info", "world.connected", { mcp_url: this.mcpUrl });
 
-      const { tools } = await client.listTools();
+      const { tools } = await withTimeout(
+        client.listTools(),
+        WORLD_CONNECT_TIMEOUT_MS,
+        "world.listTools",
+      );
       const schemas: Record<string, unknown> = {};
       this.cachedTools = tools.map((tool) => {
         schemas[tool.name] = tool.inputSchema;
@@ -412,7 +440,7 @@ export class WorldClient {
             name,
             arguments: args,
           },
-          { timeout: 22_000 },
+          { timeout: WORLD_TOOL_TIMEOUT_MS },
         );
 
         const parsed = parseToolResultPayload(raw);
@@ -442,12 +470,14 @@ export class WorldClient {
             delay_ms: delayMs,
             error: err instanceof Error ? err.message : String(err),
           });
-          // Only tear down the MCP session when the transport itself is dead (Connection closed),
-          // NOT on transient 502/503/504 gateway errors so sibling in-flight calls are not aborted.
+          // Tear down and recreate the MCP session whenever the transport is dead or timed out,
+          // so a wedged HTTP/SSE stream never hangs subsequent deliveries.
           const errMessage = err instanceof Error ? err.message : String(err);
           if (
             !errMessage.startsWith(`World tool ${name} failed:`) &&
-            /connection closed|not connected|session|econnreset/i.test(errMessage)
+            /connection closed|not connected|session|econnreset|timed out|timeout|aborted/i.test(
+              errMessage,
+            )
           ) {
             await this.close();
           }
