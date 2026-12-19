@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { evaluateRefundPolicy } from "../src/apps/halden/policy.js";
 import { ContractHandlers } from "../src/contract/handlers.js";
@@ -49,8 +52,11 @@ describe("Blue-Green Deployment & Change Orders (v1 -> v2)", () => {
       close: vi.fn().mockResolvedValue(undefined),
     };
 
+    const tmpRoot = mkdtempSync(join(tmpdir(), "vdh-bg-test-"));
     const handlers = new ContractHandlers(store, noopLog, {
       router,
+      productsDir: join(tmpRoot, "products"),
+      holdoutsDir: join(tmpRoot, "holdouts"),
       worldClientFactory: () => mockWorldClient,
     });
 
@@ -178,6 +184,7 @@ describe("Blue-Green Deployment & Change Orders (v1 -> v2)", () => {
       expect(v2Decision.requires_approval).toBe(false); // <= $500 v2 limit
     } finally {
       handlers.dispose();
+      rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

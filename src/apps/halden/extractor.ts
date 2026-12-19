@@ -82,7 +82,7 @@ async function defaultLlmCall(
   options: ExtractorOptions,
 ): Promise<string> {
   const apiKey = options.apiKey ?? process.env.LLM_API_KEY;
-  const model = options.model ?? process.env.LLM_MODEL ?? "gemini-2.5-flash";
+  const model = options.model ?? process.env.LLM_MODEL ?? "gemini-3.5-flash-lite";
 
   if (!apiKey) {
     throw new Error("LLM_API_KEY is required for ticket fact extraction");

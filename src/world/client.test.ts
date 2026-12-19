@@ -9,6 +9,11 @@ describe("WorldClient", () => {
     expect(isHttp503Error({ status: 503 })).toBe(true);
     expect(isHttp503Error({ data: { httpStatus: 503 } })).toBe(true);
     expect(isHttp503Error(new Error("HTTP 503 Service Unavailable"))).toBe(true);
+    expect(isHttp503Error(new Error("Error POSTing to endpoint: 502 Bad Gateway"))).toBe(true);
+    expect(isHttp503Error(new Error("Connection closed"))).toBe(true);
+    expect(isHttp503Error(new Error("Request timed out"))).toBe(true);
+    expect(isHttp503Error(new Error("storage error (sqlstate 57P03)"))).toBe(true);
+    expect(isHttp503Error(new Error("storage error (sqlstate 08003)"))).toBe(true);
     expect(isHttp503Error(new Error("HTTP 404 Not Found"))).toBe(false);
   });
 
@@ -54,13 +59,16 @@ describe("WorldClient", () => {
     (client as unknown as { client: { callTool: typeof callTool } }).client = { callTool };
 
     const result = await client.askPerson("persona_rosa_1", "What are the rules?");
-    expect(callTool).toHaveBeenCalledWith({
-      name: "ask_person",
-      arguments: {
-        persona_id: "persona_rosa_1",
-        question: "What are the rules?",
+    expect(callTool).toHaveBeenCalledWith(
+      {
+        name: "ask_person",
+        arguments: {
+          persona_id: "persona_rosa_1",
+          question: "What are the rules?",
+        },
       },
-    });
+      { timeout: 14_000 },
+    );
     expect(result).toEqual({
       persona_id: "persona_rosa_1",
       question: "What are the rules?",
@@ -85,16 +93,19 @@ describe("WorldClient", () => {
       product_id: "new_product",
     });
 
-    expect(callTool).toHaveBeenCalledWith({
-      name: "mark_build_complete",
-      arguments: {
-        order_id: "check-order-1",
-        release: {
-          version: "1.0.0",
-          product_id: "new_product",
+    expect(callTool).toHaveBeenCalledWith(
+      {
+        name: "mark_build_complete",
+        arguments: {
+          order_id: "check-order-1",
+          release: {
+            version: "1.0.0",
+            product_id: "new_product",
+          },
         },
       },
-    });
+      { timeout: 14_000 },
+    );
   });
 
   it("reportChangeLive sends strictly order_id and version with no extra keys", async () => {
@@ -111,13 +122,16 @@ describe("WorldClient", () => {
 
     await client.reportChangeLive("check-order-2", "2.0.0");
 
-    expect(callTool).toHaveBeenCalledWith({
-      name: "report_change_live",
-      arguments: {
-        order_id: "check-order-2",
-        version: "2.0.0",
+    expect(callTool).toHaveBeenCalledWith(
+      {
+        name: "report_change_live",
+        arguments: {
+          order_id: "check-order-2",
+          version: "2.0.0",
+        },
       },
-    });
+      { timeout: 14_000 },
+    );
   });
 
   it("createWorldClient accepts either factory_token or app_token", () => {

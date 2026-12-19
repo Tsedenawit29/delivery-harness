@@ -69,6 +69,140 @@ export interface ProcessedTicketRecord {
   created_at: string;
 }
 
+export interface StageRunRecord {
+  id: number;
+  run_id: string;
+  product_id: string;
+  release_version: string;
+  stage: string;
+  harness: string;
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cost_usd: number;
+  duration_ms: number;
+  outcome: string;
+  commit_sha: string | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface NewStageRunInput {
+  run_id: string;
+  product_id: string;
+  release_version: string;
+  stage: string;
+  harness: string;
+  model: string;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cost_usd?: number;
+  duration_ms: number;
+  outcome: "ok" | "failed" | "blocked" | "skipped";
+  commit_sha?: string | null;
+  notes?: string | null;
+}
+
+export type IssueSource = "order" | "change" | "watcher" | "gate";
+export type IssueStatus = "open" | "in_progress" | "closed";
+
+export interface IssueRecord {
+  id: number;
+  product_id: string;
+  run_id: string | null;
+  title: string;
+  description: string;
+  source: IssueSource;
+  status: IssueStatus;
+  commit_sha: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NewIssueInput {
+  product_id: string;
+  run_id?: string | null;
+  title: string;
+  description: string;
+  source: IssueSource;
+  status?: IssueStatus;
+  commit_sha?: string | null;
+}
+
+export interface DeliveryMetricRecord {
+  id: number;
+  run_id: string;
+  product_id: string;
+  request_id: string;
+  kind: string;
+  served_by_version: string;
+  status: string;
+  latency_ms: number;
+  retries: number;
+  error: string | null;
+  created_at: string;
+}
+
+export interface NewDeliveryMetricInput {
+  run_id: string;
+  product_id: string;
+  request_id: string;
+  kind: string;
+  served_by_version: string;
+  status: string;
+  latency_ms: number;
+  retries?: number;
+  error?: string | null;
+}
+
+export interface RunGuardrailsRecord {
+  run_id: string;
+  test_mode_only: boolean;
+  budget_usd: number;
+  spent_usd: number;
+  killed: boolean;
+  kill_reason: string | null;
+  updated_at: string;
+}
+
+export interface MoldRecord {
+  mold_key: string;
+  product_id: string;
+  version: string;
+  mold_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type DeploymentStatus = "staging" | "live" | "draining" | "stopped" | "failed";
+
+export interface DeploymentRecord {
+  deployment_key: string;
+  product_id: string;
+  version: string;
+  port: number;
+  health_url: string;
+  public_health_url: string | null;
+  repo_url: string | null;
+  commit_sha: string | null;
+  image_digest: string;
+  status: DeploymentStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertDeploymentInput {
+  product_id: string;
+  version: string;
+  port: number;
+  health_url: string;
+  public_health_url?: string | null;
+  repo_url?: string | null;
+  commit_sha?: string | null;
+  image_digest: string;
+  status: DeploymentStatus;
+}
+
 export class HarnessStore {
   private readonly db: DatabaseSync;
 
@@ -217,6 +351,100 @@ export class HarnessStore {
         response_json TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS stage_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        product_id TEXT NOT NULL,
+        release_version TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        outcome TEXT NOT NULL,
+        commit_sha TEXT,
+        notes TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_stage_runs_run_id
+        ON stage_runs(run_id, id ASC);
+
+      CREATE TABLE IF NOT EXISTS issues (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        product_id TEXT NOT NULL,
+        run_id TEXT,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        source TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        commit_sha TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_issues_product_id
+        ON issues(product_id, id DESC);
+
+      CREATE TABLE IF NOT EXISTS delivery_metrics (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        product_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        served_by_version TEXT NOT NULL,
+        status TEXT NOT NULL,
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        retries INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_delivery_metrics_run_id
+        ON delivery_metrics(run_id, id ASC);
+
+      CREATE TABLE IF NOT EXISTS run_guardrails (
+        run_id TEXT PRIMARY KEY,
+        test_mode_only INTEGER NOT NULL DEFAULT 1,
+        budget_usd REAL NOT NULL DEFAULT 5.0,
+        spent_usd REAL NOT NULL DEFAULT 0.0,
+        killed INTEGER NOT NULL DEFAULT 0,
+        kill_reason TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS molds (
+        mold_key TEXT PRIMARY KEY,
+        product_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        mold_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_molds_product_version
+        ON molds(product_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS deployments (
+        deployment_key TEXT PRIMARY KEY,
+        product_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        health_url TEXT NOT NULL,
+        public_health_url TEXT,
+        repo_url TEXT,
+        commit_sha TEXT,
+        image_digest TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_deployments_product
+        ON deployments(product_id, updated_at DESC);
     `);
   }
 
@@ -438,7 +666,12 @@ export class HarnessStore {
        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
        ON CONFLICT(ticket_id) DO UPDATE SET
          approval_id = COALESCE(excluded.approval_id, pending_approvals.approval_id),
+         order_id = excluded.order_id,
+         line_id = excluded.line_id,
+         amount_cents = excluded.amount_cents,
          decision_json = excluded.decision_json,
+         status = 'pending',
+         created_at = excluded.created_at,
          updated_at = excluded.updated_at`,
     );
     stmt.run(
@@ -457,10 +690,11 @@ export class HarnessStore {
     const stmt = this.db.prepare(
       `SELECT ticket_id, approval_id, order_id, line_id, amount_cents, decision_json, status, created_at, updated_at
        FROM pending_approvals
-       WHERE ticket_id = ? OR approval_id = ?
+       WHERE ticket_id = ? OR approval_id = ? OR order_id = ?
+       ORDER BY updated_at DESC
        LIMIT 1`,
     );
-    return stmt.get(ticketOrApprovalId, ticketOrApprovalId) as
+    return stmt.get(ticketOrApprovalId, ticketOrApprovalId, ticketOrApprovalId) as
       | PendingApprovalRecord
       | undefined;
   }
@@ -600,6 +834,396 @@ export class HarnessStore {
        VALUES (?, ?, ?, ?, ?)`,
     );
     stmt.run(ticketKey, runId, ticketId, JSON.stringify(response), now);
+  }
+
+  /**
+   * Finds an earlier distinct ticket already processed for the same `(run_id, order_id)`
+   * so duplicate complaints about the same order can be merged (`helpdesk_merge`) instead of paid twice.
+   */
+  getEarlierTicketForOrder(
+    runId: string,
+    orderId: string,
+    currentTicketId: string,
+  ): string | undefined {
+    const stmt = this.db.prepare(
+      `SELECT request_id
+       FROM deliveries
+       WHERE idempotency_key LIKE ? AND order_id = ? AND request_id != ? AND request_id NOT LIKE 'again-%'
+       ORDER BY created_at ASC
+       LIMIT 1`,
+    );
+    const row = stmt.get(`${runId}:%`, orderId, currentTicketId) as
+      | { request_id: string }
+      | undefined;
+    return row?.request_id;
+  }
+
+  recordStageRun(input: NewStageRunInput): StageRunRecord {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT INTO stage_runs
+       (run_id, product_id, release_version, stage, harness, model, prompt_tokens, completion_tokens, cost_usd, duration_ms, outcome, commit_sha, notes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const res = stmt.run(
+      input.run_id,
+      input.product_id,
+      input.release_version,
+      input.stage,
+      input.harness,
+      input.model,
+      input.prompt_tokens ?? 0,
+      input.completion_tokens ?? 0,
+      input.cost_usd ?? 0,
+      Math.max(0, Math.round(input.duration_ms)),
+      input.outcome,
+      input.commit_sha ?? null,
+      input.notes ?? null,
+      now,
+    );
+    const id = Number(res.lastInsertRowid);
+    const row = this.db
+      .prepare(`SELECT * FROM stage_runs WHERE id = ?`)
+      .get(id) as StageRunRecord | undefined;
+    if (!row) {
+      throw new Error(`Failed to load stage_run ${id}`);
+    }
+    return row;
+  }
+
+  listStageRuns(filter?: { run_id?: string; product_id?: string }): StageRunRecord[] {
+    if (filter?.run_id) {
+      return this.db
+        .prepare(`SELECT * FROM stage_runs WHERE run_id = ? ORDER BY id ASC`)
+        .all(filter.run_id) as unknown as StageRunRecord[];
+    }
+    if (filter?.product_id) {
+      return this.db
+        .prepare(`SELECT * FROM stage_runs WHERE product_id = ? ORDER BY id ASC`)
+        .all(filter.product_id) as unknown as StageRunRecord[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM stage_runs ORDER BY id ASC`)
+      .all() as unknown as StageRunRecord[];
+  }
+
+  createIssue(input: NewIssueInput): IssueRecord {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT INTO issues
+       (product_id, run_id, title, description, source, status, commit_sha, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const res = stmt.run(
+      input.product_id,
+      input.run_id ?? null,
+      input.title,
+      input.description,
+      input.source,
+      input.status ?? "open",
+      input.commit_sha ?? null,
+      now,
+      now,
+    );
+    const id = Number(res.lastInsertRowid);
+    const row = this.db
+      .prepare(`SELECT * FROM issues WHERE id = ?`)
+      .get(id) as IssueRecord | undefined;
+    if (!row) {
+      throw new Error(`Failed to load issue ${id}`);
+    }
+    return row;
+  }
+
+  updateIssue(
+    id: number,
+    patch: { status?: IssueStatus; commit_sha?: string | null; description?: string },
+  ): IssueRecord | undefined {
+    const existing = this.db
+      .prepare(`SELECT * FROM issues WHERE id = ?`)
+      .get(id) as IssueRecord | undefined;
+    if (!existing) {
+      return undefined;
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE issues
+         SET status = ?, commit_sha = ?, description = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? existing.status,
+        patch.commit_sha !== undefined ? patch.commit_sha : existing.commit_sha,
+        patch.description ?? existing.description,
+        now,
+        id,
+      );
+    return this.db
+      .prepare(`SELECT * FROM issues WHERE id = ?`)
+      .get(id) as IssueRecord | undefined;
+  }
+
+  listIssues(filter?: {
+    product_id?: string;
+    run_id?: string;
+    status?: IssueStatus;
+  }): IssueRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string> = [];
+    if (filter?.product_id) {
+      clauses.push("product_id = ?");
+      params.push(filter.product_id);
+    }
+    if (filter?.run_id) {
+      clauses.push("run_id = ?");
+      params.push(filter.run_id);
+    }
+    if (filter?.status) {
+      clauses.push("status = ?");
+      params.push(filter.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    return this.db
+      .prepare(`SELECT * FROM issues ${where} ORDER BY id DESC`)
+      .all(...params) as unknown as IssueRecord[];
+  }
+
+  recordDeliveryMetric(input: NewDeliveryMetricInput): DeliveryMetricRecord {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT INTO delivery_metrics
+       (run_id, product_id, request_id, kind, served_by_version, status, latency_ms, retries, error, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const res = stmt.run(
+      input.run_id,
+      input.product_id,
+      input.request_id,
+      input.kind,
+      input.served_by_version,
+      input.status,
+      Math.max(0, Math.round(input.latency_ms)),
+      input.retries ?? 0,
+      input.error ?? null,
+      now,
+    );
+    const id = Number(res.lastInsertRowid);
+    const row = this.db
+      .prepare(`SELECT * FROM delivery_metrics WHERE id = ?`)
+      .get(id) as DeliveryMetricRecord | undefined;
+    if (!row) {
+      throw new Error(`Failed to load delivery_metric ${id}`);
+    }
+    return row;
+  }
+
+  listDeliveryMetrics(filter?: {
+    run_id?: string;
+    product_id?: string;
+  }): DeliveryMetricRecord[] {
+    if (filter?.run_id) {
+      return this.db
+        .prepare(`SELECT * FROM delivery_metrics WHERE run_id = ? ORDER BY id ASC`)
+        .all(filter.run_id) as unknown as DeliveryMetricRecord[];
+    }
+    if (filter?.product_id) {
+      return this.db
+        .prepare(`SELECT * FROM delivery_metrics WHERE product_id = ? ORDER BY id ASC`)
+        .all(filter.product_id) as unknown as DeliveryMetricRecord[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM delivery_metrics ORDER BY id ASC`)
+      .all() as unknown as DeliveryMetricRecord[];
+  }
+
+  private mapGuardrailsRow(row: {
+    run_id: string;
+    test_mode_only: number;
+    budget_usd: number;
+    spent_usd: number;
+    killed: number;
+    kill_reason: string | null;
+    updated_at: string;
+  }): RunGuardrailsRecord {
+    return {
+      run_id: row.run_id,
+      test_mode_only: row.test_mode_only === 1,
+      budget_usd: row.budget_usd,
+      spent_usd: row.spent_usd,
+      killed: row.killed === 1,
+      kill_reason: row.kill_reason,
+      updated_at: row.updated_at,
+    };
+  }
+
+  getOrCreateRunGuardrails(
+    runId: string,
+    defaults?: { test_mode_only?: boolean; budget_usd?: number },
+  ): RunGuardrailsRecord {
+    const existing = this.db
+      .prepare(`SELECT * FROM run_guardrails WHERE run_id = ?`)
+      .get(runId) as Parameters<HarnessStore["mapGuardrailsRow"]>[0] | undefined;
+    if (existing) {
+      return this.mapGuardrailsRow(existing);
+    }
+    const now = new Date().toISOString();
+    const testModeOnly = defaults?.test_mode_only ?? true;
+    const budgetUsd =
+      defaults?.budget_usd ??
+      (Number.isFinite(Number(process.env.RUN_BUDGET_USD)) &&
+      Number(process.env.RUN_BUDGET_USD) > 0
+        ? Number(process.env.RUN_BUDGET_USD)
+        : 5.0);
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO run_guardrails
+         (run_id, test_mode_only, budget_usd, spent_usd, killed, kill_reason, updated_at)
+         VALUES (?, ?, ?, 0.0, 0, NULL, ?)`,
+      )
+      .run(runId, testModeOnly ? 1 : 0, budgetUsd, now);
+    const created = this.db
+      .prepare(`SELECT * FROM run_guardrails WHERE run_id = ?`)
+      .get(runId) as Parameters<HarnessStore["mapGuardrailsRow"]>[0];
+    return this.mapGuardrailsRow(created);
+  }
+
+  addRunSpend(runId: string, deltaUsd: number): RunGuardrailsRecord {
+    this.getOrCreateRunGuardrails(runId);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE run_guardrails
+         SET spent_usd = spent_usd + ?, updated_at = ?
+         WHERE run_id = ?`,
+      )
+      .run(Math.max(0, deltaUsd), now, runId);
+    return this.getOrCreateRunGuardrails(runId);
+  }
+
+  tripRunKillSwitch(runId: string, reason: string): RunGuardrailsRecord {
+    this.getOrCreateRunGuardrails(runId);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE run_guardrails
+         SET killed = 1, kill_reason = ?, updated_at = ?
+         WHERE run_id = ?`,
+      )
+      .run(reason, now, runId);
+    return this.getOrCreateRunGuardrails(runId);
+  }
+
+  listRunGuardrails(): RunGuardrailsRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM run_guardrails ORDER BY updated_at DESC`)
+      .all() as unknown as Array<Parameters<HarnessStore["mapGuardrailsRow"]>[0]>;
+    return rows.map((row) => this.mapGuardrailsRow(row));
+  }
+
+  saveMold(productId: string, version: string, mold: unknown): MoldRecord {
+    const now = new Date().toISOString();
+    const moldKey = `${productId}:${version}`;
+    this.db
+      .prepare(
+        `INSERT INTO molds (mold_key, product_id, version, mold_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(mold_key) DO UPDATE SET
+           mold_json = excluded.mold_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(moldKey, productId, version, JSON.stringify(mold), now, now);
+    return this.db
+      .prepare(`SELECT * FROM molds WHERE mold_key = ?`)
+      .get(moldKey) as unknown as MoldRecord;
+  }
+
+  getMold<T = unknown>(productId: string, version?: string): T | undefined {
+    const row = version
+      ? (this.db
+          .prepare(`SELECT mold_json FROM molds WHERE mold_key = ?`)
+          .get(`${productId}:${version}`) as { mold_json: string } | undefined)
+      : (this.db
+          .prepare(
+            `SELECT mold_json FROM molds WHERE product_id = ? ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .get(productId) as { mold_json: string } | undefined);
+    if (!row) {
+      return undefined;
+    }
+    return JSON.parse(row.mold_json) as T;
+  }
+
+  listMolds(productId?: string): MoldRecord[] {
+    if (productId) {
+      return this.db
+        .prepare(`SELECT * FROM molds WHERE product_id = ? ORDER BY updated_at DESC`)
+        .all(productId) as unknown as MoldRecord[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM molds ORDER BY updated_at DESC`)
+      .all() as unknown as MoldRecord[];
+  }
+
+  upsertDeployment(input: UpsertDeploymentInput): DeploymentRecord {
+    const now = new Date().toISOString();
+    const key = `${input.product_id}:${input.version}`;
+    this.db
+      .prepare(
+        `INSERT INTO deployments
+         (deployment_key, product_id, version, port, health_url, public_health_url, repo_url, commit_sha, image_digest, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(deployment_key) DO UPDATE SET
+           port = excluded.port,
+           health_url = excluded.health_url,
+           public_health_url = excluded.public_health_url,
+           repo_url = excluded.repo_url,
+           commit_sha = excluded.commit_sha,
+           image_digest = excluded.image_digest,
+           status = excluded.status,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        key,
+        input.product_id,
+        input.version,
+        input.port,
+        input.health_url,
+        input.public_health_url ?? null,
+        input.repo_url ?? null,
+        input.commit_sha ?? null,
+        input.image_digest,
+        input.status,
+        now,
+        now,
+      );
+    return this.db
+      .prepare(`SELECT * FROM deployments WHERE deployment_key = ?`)
+      .get(key) as unknown as DeploymentRecord;
+  }
+
+  updateDeploymentStatus(
+    productId: string,
+    version: string,
+    status: DeploymentStatus,
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE deployments SET status = ?, updated_at = ? WHERE deployment_key = ?`,
+      )
+      .run(status, now, `${productId}:${version}`);
+  }
+
+  listDeployments(productId?: string): DeploymentRecord[] {
+    if (productId) {
+      return this.db
+        .prepare(`SELECT * FROM deployments WHERE product_id = ? ORDER BY updated_at DESC`)
+        .all(productId) as unknown as DeploymentRecord[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM deployments ORDER BY updated_at DESC`)
+      .all() as unknown as DeploymentRecord[];
   }
 
   close(): void {

@@ -53,6 +53,7 @@ export interface OrderRecordForPolicy {
   label_fee_cents?: number;
   is_holiday_window?: boolean;
   is_gift?: boolean;
+  open_dispute?: boolean;
   items: OrderLineItem[];
 }
 
@@ -409,11 +410,12 @@ function evaluateLiveHaldenPolicy(
   if (
     facts.safety_or_legal_threat ||
     facts.payment_dispute ||
+    Boolean(order?.open_dispute) ||
     (input.returns_last_90_days ?? 0) > 3
   ) {
     const why = facts.safety_or_legal_threat
       ? "injury, safety issue, or legal threat"
-      : facts.payment_dispute
+      : facts.payment_dispute || order?.open_dispute
         ? "open payment dispute"
         : `${input.returns_last_90_days} returns in the last 90 days (>3 limit)`;
     return {

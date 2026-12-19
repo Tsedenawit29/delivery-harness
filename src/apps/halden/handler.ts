@@ -58,9 +58,12 @@ export interface HaldenDeliveryParams {
   worldClientFactory?: (world: WorldConfig, log: LoggerFn) => HaldenWorldClient;
 }
 
+const WORLD_POOL_SIZE = 12;
+
 interface PooledClientEntry {
   token: string;
-  client: HaldenWorldClient;
+  clients: HaldenWorldClient[];
+  nextIdx: number;
 }
 
 const worldClientPool = new Map<string, PooledClientEntry>();
@@ -100,7 +103,7 @@ export async function runWithTicketDedup(
 
 export async function closeAllHaldenWorldClients(): Promise<void> {
   for (const entry of worldClientPool.values()) {
-    await entry.client.close();
+    await Promise.allSettled(entry.clients.map((c) => c.close()));
   }
   worldClientPool.clear();
   loggedToolsByRun.clear();
@@ -125,16 +128,21 @@ export async function prewarmRunWorldClient(
   if (!token || typeof world.mcp_url !== "string" || !/^https?:\/\//i.test(world.mcp_url)) {
     return;
   }
+  // Keep an existing live pool intact when the app_token has not changed (e.g. mid-shift change orders),
+  // so active deliveries never lose their open MCP sessions during a v1 -> v2 cutover.
   const existing = worldClientPool.get(runId);
-  if (existing && existing.token === token) {
+  if (existing && existing.token === token && existing.clients.length > 0) {
     return;
   }
-  const client = createWorldClient(world, "app_token", log);
-  await client.listTools();
-  worldClientPool.set(runId, { token, client });
   if (existing) {
-    void existing.client.close().catch(() => {});
+    worldClientPool.delete(runId);
+    void Promise.allSettled(existing.clients.map((c) => c.close()));
   }
+  const clients: HaldenWorldClient[] = [];
+  for (let i = 0; i < WORLD_POOL_SIZE; i += 1) {
+    clients.push(createWorldClient(world, "app_token", log));
+  }
+  worldClientPool.set(runId, { token, clients, nextIdx: 0 });
 }
 
 export async function getOrCreateRunWorldClient(
@@ -149,18 +157,23 @@ export async function getOrCreateRunWorldClient(
 
   const token = getWorldAppToken(world);
   const existing = worldClientPool.get(runId);
-  if (existing && existing.token === token) {
-    return { client: existing.client, managed: true };
+  if (existing && existing.token === token && existing.clients.length > 0) {
+    const client = existing.clients[existing.nextIdx % existing.clients.length];
+    existing.nextIdx = (existing.nextIdx + 1) % existing.clients.length;
+    return { client, managed: true };
   }
 
   if (existing) {
-    await existing.client.close();
+    await Promise.allSettled(existing.clients.map((c) => c.close()));
     worldClientPool.delete(runId);
   }
 
-  const client = createWorldClient(world, "app_token", log);
-  worldClientPool.set(runId, { token, client });
-  return { client, managed: true };
+  const clients: HaldenWorldClient[] = [];
+  for (let i = 0; i < WORLD_POOL_SIZE; i += 1) {
+    clients.push(createWorldClient(world, "app_token", log));
+  }
+  worldClientPool.set(runId, { token, clients, nextIdx: 1 % clients.length });
+  return { client: clients[0], managed: true };
 }
 
 /**
@@ -549,6 +562,7 @@ export function normalizeWorldOrder(
     raw,
   );
   let rec: Record<string, unknown> | undefined;
+  let parentObj: Record<string, unknown> | undefined;
   if (Array.isArray(unwrapped)) {
     rec =
       (fallbackOrderId
@@ -563,6 +577,7 @@ export function normalizeWorldOrder(
       (unwrapped[0] as Record<string, unknown> | undefined);
   } else if (unwrapped && typeof unwrapped === "object") {
     const obj = unwrapped as Record<string, unknown>;
+    parentObj = obj;
     const listCandidate = Array.isArray(obj.orders)
       ? obj.orders
       : Array.isArray(obj.results)
@@ -642,21 +657,31 @@ export function normalizeWorldOrder(
   let shippingCents = toMinorUnitsCents(
     rec,
     ["shipping_cents", "shipping_minor", "shipping_amount_cents"],
-    ["shipping", "shipping_amount"],
+    ["shipping", "shipping_amount", "shipping_fee"],
     0,
   );
+  if (shippingCents === 0 && parentObj && parentObj !== rec) {
+    shippingCents = toMinorUnitsCents(
+      parentObj,
+      ["shipping_cents", "shipping_minor", "shipping_amount_cents"],
+      ["shipping", "shipping_amount", "shipping_fee"],
+      0,
+    );
+  }
 
-  const rawItems = Array.isArray(rec.lines)
-    ? rec.lines
-    : Array.isArray(rec.order_lines)
-      ? rec.order_lines
-      : Array.isArray(rec.items)
-        ? rec.items
-        : Array.isArray(rec.line_items)
-          ? rec.line_items
-          : Array.isArray(rec.products)
-            ? rec.products
-            : [];
+  const findLineArray = (source?: Record<string, unknown>): unknown[] | undefined => {
+    if (!source) return undefined;
+    for (const key of ["lines", "order_lines", "items", "line_items", "products"]) {
+      if (Array.isArray(source[key])) {
+        return source[key] as unknown[];
+      }
+    }
+    return undefined;
+  };
+  const rawItems =
+    findLineArray(rec) ??
+    (parentObj && parentObj !== rec ? findLineArray(parentObj) : undefined) ??
+    [];
   const productEntries: Array<Record<string, unknown>> = [];
   for (const rawEntry of rawItems) {
     if (!rawEntry || typeof rawEntry !== "object") {
@@ -862,6 +887,19 @@ export function normalizeWorldOrder(
     }
   }
 
+  const hasOpenDispute = Boolean(
+    rec.open_dispute ??
+      rec.has_open_dispute ??
+      rec.dispute ??
+      rec.disputed ??
+      (parentObj && parentObj !== rec
+        ? (parentObj.open_dispute ??
+          parentObj.has_open_dispute ??
+          parentObj.dispute ??
+          parentObj.disputed)
+        : false),
+  );
+
   return {
     order_id: orderId,
     customer_id: customerId,
@@ -870,7 +908,12 @@ export function normalizeWorldOrder(
     shipping_cents: shippingCents,
     is_holiday_window:
       typeof rec.is_holiday_window === "boolean" ? rec.is_holiday_window : undefined,
-    is_gift: Boolean(rec.is_gift ?? rec.gift),
+    is_gift: Boolean(
+      rec.is_gift ??
+        rec.gift ??
+        (parentObj && parentObj !== rec ? (parentObj.is_gift ?? parentObj.gift) : false),
+    ),
+    open_dispute: hasOpenDispute,
     items,
   };
 }

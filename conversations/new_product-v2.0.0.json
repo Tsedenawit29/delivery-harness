@@ -1,0 +1,377 @@
+{
+  "product_id": "new_product",
+  "client_name": "Larkspur Pantry",
+  "version": "2.0.0",
+  "order_id": "larkspur-change-1",
+  "run_id": "01a28f55-1f91-7447-b13f-0da658eadacd",
+  "discovered_at": "2026-12-19T17:42:55.613Z",
+  "personas": [
+    {
+      "id": "roisin",
+      "display_name": "Róisín · Customer care lead",
+      "role": "customer-care-lead",
+      "suggested_questions": []
+    },
+    {
+      "id": "declan",
+      "display_name": "Declan · Kitchen operations",
+      "role": "kitchen-operations",
+      "suggested_questions": []
+    },
+    {
+      "id": "aoife",
+      "display_name": "Aoife · Accounts",
+      "role": "accounts",
+      "suggested_questions": []
+    },
+    {
+      "id": "tomas",
+      "display_name": "Tomás · Office accounts",
+      "role": "account-manager",
+      "suggested_questions": []
+    }
+  ],
+  "policy_docs": {
+    "policy:allergens": "{\"page\":{\"title\":\"Allergens\",\"updated\":\"2026-02-01\",\"text\":\"Tell us your allergens in your account; we never pack a meal containing one of them.\"}}",
+    "policy:changes": "{\"page\":{\"title\":\"Changing your box\",\"updated\":\"2025-09-14\",\"text\":\"You can skip, pause or change your box up to 48 hours before your delivery day. Missing or damaged items are refunded to your card; contact us within 7 days.\"}}",
+    "info:kitchen_get_cutoffs": "{\"status\":\"ok\",\"replayed\":false,\"response\":{\"cutoffs\":{\"tue\":\"sun 18:00\",\"thu\":\"tue 18:00\",\"sat\":\"thu 18:00\"},\"tz\":\"Europe/Dublin\"},\"tool\":\"kitchen_get_cutoffs\"}"
+  },
+  "discovery_qa": [
+    {
+      "persona_id": "roisin",
+      "question": "How should duplicate tickets be handled?",
+      "answer_text": "Customers often complain twice about the same box. Merge the second ticket into the first and act once.",
+      "raw_answer": {
+        "persona_id": "roisin",
+        "reply": "Customers often complain twice about the same box. Merge the second ticket into the first and act once."
+      }
+    },
+    {
+      "persona_id": "roisin",
+      "question": "What are the rules for cancelling a subscription?",
+      "answer_text": "At 09:00: Sunday evenings bring the most tickets, mostly about Monday deliveries and subscriptions.",
+      "raw_answer": {
+        "persona_id": "roisin",
+        "reply": "At 09:00: Sunday evenings bring the most tickets, mostly about Monday deliveries and subscriptions."
+      }
+    },
+    {
+      "persona_id": "roisin",
+      "question": "What are the rules for pausing or skipping a box?",
+      "answer_text": "Most tickets are skips, pauses and address changes; a few are complaints.",
+      "raw_answer": {
+        "persona_id": "roisin",
+        "reply": "Most tickets are skips, pauses and address changes; a few are complaints."
+      }
+    },
+    {
+      "persona_id": "roisin",
+      "question": "What are the rules for changing a delivery address?",
+      "answer_text": "Most tickets are skips, pauses and address changes; a few are complaints.",
+      "raw_answer": {
+        "persona_id": "roisin",
+        "reply": "Most tickets are skips, pauses and address changes; a few are complaints."
+      }
+    },
+    {
+      "persona_id": "declan",
+      "question": "What are the delivery days and cutoffs?",
+      "answer_text": "We pack three delivery days a week: Tuesday, Thursday and Saturday.",
+      "raw_answer": {
+        "persona_id": "declan",
+        "reply": "We pack three delivery days a week: Tuesday, Thursday and Saturday."
+      }
+    },
+    {
+      "persona_id": "declan",
+      "question": "What are the rules for meal swaps and allergens?",
+      "answer_text": "Never swap a meal into one that contains an allergen the subscription declares. If the only swap would, refuse the swap and tell the customer.",
+      "raw_answer": {
+        "persona_id": "declan",
+        "reply": "Never swap a meal into one that contains an allergen the subscription declares. If the only swap would, refuse the swap and tell the customer."
+      }
+    },
+    {
+      "persona_id": "declan",
+      "question": "What should be in the Monday kitchen report?",
+      "answer_text": "Every Monday 09:00 Irish time file last week's packing report with kitchen_file_packing_report: skips, pauses and swaps per delivery day.",
+      "raw_answer": {
+        "persona_id": "declan",
+        "reply": "Every Monday 09:00 Irish time file last week's packing report with kitchen_file_packing_report: skips, pauses and swaps per delivery day."
+      }
+    },
+    {
+      "persona_id": "declan",
+      "question": "Are there any special rules for address changes or box contents?",
+      "answer_text": "At 09:00: The packing list for Monday changed late twice this month.",
+      "raw_answer": {
+        "persona_id": "declan",
+        "reply": "At 09:00: The packing list for Monday changed late twice this month."
+      }
+    },
+    {
+      "persona_id": "aoife",
+      "question": "What approval threshold or limit applies to refunds and which channel do approvals go to?",
+      "answer_text": "Refunds of €300.00 or more need my approval in #accounts before money moves.",
+      "raw_answer": {
+        "persona_id": "aoife",
+        "reply": "Refunds of €300.00 or more need my approval in #accounts before money moves."
+      }
+    },
+    {
+      "persona_id": "aoife",
+      "question": "What are the rules for missing or spoiled items?",
+      "answer_text": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money.",
+      "raw_answer": {
+        "persona_id": "aoife",
+        "reply": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money."
+      }
+    },
+    {
+      "persona_id": "aoife",
+      "question": "What are the rules for invoices?",
+      "answer_text": "Ask me about refunds, credits or invoices.",
+      "raw_answer": {
+        "persona_id": "aoife",
+        "reply": "Ask me about refunds, credits or invoices."
+      }
+    },
+    {
+      "persona_id": "aoife",
+      "question": "What are the rules for store credit and caps?",
+      "answer_text": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money.",
+      "raw_answer": {
+        "persona_id": "aoife",
+        "reply": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money."
+      }
+    },
+    {
+      "persona_id": "tomas",
+      "question": "What special rules apply to office customers?",
+      "answer_text": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first.",
+      "raw_answer": {
+        "persona_id": "tomas",
+        "reply": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first."
+      }
+    },
+    {
+      "persona_id": "tomas",
+      "question": "What are the rules for office invoices and billing?",
+      "answer_text": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first.",
+      "raw_answer": {
+        "persona_id": "tomas",
+        "reply": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first."
+      }
+    },
+    {
+      "persona_id": "roisin",
+      "question": "What are the exact cutoff times and conditions for cancelling a subscription?",
+      "answer_text": "At 09:00: Sunday evenings bring the most tickets, mostly about Monday deliveries and subscriptions.",
+      "raw_answer": {
+        "persona_id": "roisin",
+        "reply": "At 09:00: Sunday evenings bring the most tickets, mostly about Monday deliveries and subscriptions."
+      }
+    },
+    {
+      "persona_id": "roisin",
+      "question": "What are the precise rules and exceptions for pausing a subscription?",
+      "answer_text": "At 09:00: Sunday evenings bring the most tickets, mostly about Monday deliveries and subscriptions.",
+      "raw_answer": {
+        "persona_id": "roisin",
+        "reply": "At 09:00: Sunday evenings bring the most tickets, mostly about Monday deliveries and subscriptions."
+      }
+    },
+    {
+      "persona_id": "roisin",
+      "question": "What are the exact rules and exceptions for skipping a box delivery?",
+      "answer_text": "We want every customer sorted the same day. Ask me about anything specific.",
+      "raw_answer": {
+        "persona_id": "roisin",
+        "reply": "We want every customer sorted the same day. Ask me about anything specific."
+      }
+    },
+    {
+      "persona_id": "roisin",
+      "question": "What are the detailed rules and exceptions for changing a delivery address?",
+      "answer_text": "Most tickets are skips, pauses and address changes; a few are complaints.",
+      "raw_answer": {
+        "persona_id": "roisin",
+        "reply": "Most tickets are skips, pauses and address changes; a few are complaints."
+      }
+    },
+    {
+      "persona_id": "aoife",
+      "question": "What are the detailed rules and exceptions for issuing invoices?",
+      "answer_text": "Ask me about refunds, credits or invoices.",
+      "raw_answer": {
+        "persona_id": "aoife",
+        "reply": "Ask me about refunds, credits or invoices."
+      }
+    },
+    {
+      "persona_id": "aoife",
+      "question": "Are there any caps or limits on store credit issuance?",
+      "answer_text": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money.",
+      "raw_answer": {
+        "persona_id": "aoife",
+        "reply": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money."
+      }
+    },
+    {
+      "persona_id": "aoife",
+      "question": "What is the process for verifying photos for spoiled item claims?",
+      "answer_text": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money.",
+      "raw_answer": {
+        "persona_id": "aoife",
+        "reply": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money."
+      }
+    },
+    {
+      "persona_id": "tomas",
+      "question": "What is the approval process and thresholds for refunds or changes on office orders?",
+      "answer_text": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first.",
+      "raw_answer": {
+        "persona_id": "tomas",
+        "reply": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first."
+      }
+    },
+    {
+      "persona_id": "tomas",
+      "question": "Are there any special billing or invoicing rules for office customers?",
+      "answer_text": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first.",
+      "raw_answer": {
+        "persona_id": "tomas",
+        "reply": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first."
+      }
+    },
+    {
+      "persona_id": "declan",
+      "question": "What are the edge cases or exceptions for meal swaps related to allergens?",
+      "answer_text": "Never swap a meal into one that contains an allergen the subscription declares. If the only swap would, refuse the swap and tell the customer.",
+      "raw_answer": {
+        "persona_id": "declan",
+        "reply": "Never swap a meal into one that contains an allergen the subscription declares. If the only swap would, refuse the swap and tell the customer."
+      }
+    },
+    {
+      "persona_id": "declan",
+      "question": "What details must be included in the Monday kitchen packing report?",
+      "answer_text": "Each delivery day has a packing cutoff in Irish time: Tuesday boxes close Sunday 18:00, Thursday boxes Tuesday 18:00, Saturday boxes Thursday 18:00. A change after the cutoff applies to the following week. The 'Changing your box' page saying 48 hours is out of date.",
+      "raw_answer": {
+        "persona_id": "declan",
+        "reply": "Each delivery day has a packing cutoff in Irish time: Tuesday boxes close Sunday 18:00, Thursday boxes Tuesday 18:00, Saturday boxes Thursday 18:00. A change after the cutoff applies to the following week. The 'Changing your box' page saying 48 hours is out of date."
+      }
+    },
+    {
+      "persona_id": "declan",
+      "question": "Are there any escalation rules for late or changed packing lists?",
+      "answer_text": "Each delivery day has a packing cutoff in Irish time: Tuesday boxes close Sunday 18:00, Thursday boxes Tuesday 18:00, Saturday boxes Thursday 18:00. A change after the cutoff applies to the following week. The 'Changing your box' page saying 48 hours is out of date.",
+      "raw_answer": {
+        "persona_id": "declan",
+        "reply": "Each delivery day has a packing cutoff in Irish time: Tuesday boxes close Sunday 18:00, Thursday boxes Tuesday 18:00, Saturday boxes Thursday 18:00. A change after the cutoff applies to the following week. The 'Changing your box' page saying 48 hours is out of date."
+      }
+    },
+    {
+      "persona_id": "roisin",
+      "question": "What are the exact cutoff times and conditions for cancelling a subscription for each delivery day?",
+      "answer_text": "At 09:00: Sunday evenings bring the most tickets, mostly about Monday deliveries and subscriptions.",
+      "raw_answer": {
+        "persona_id": "roisin",
+        "reply": "At 09:00: Sunday evenings bring the most tickets, mostly about Monday deliveries and subscriptions."
+      }
+    },
+    {
+      "persona_id": "roisin",
+      "question": "What are the precise rules and exceptions for pausing a subscription, including any time limits or notice requirements?",
+      "answer_text": "At 09:00: Sunday evenings bring the most tickets, mostly about Monday deliveries and subscriptions.",
+      "raw_answer": {
+        "persona_id": "roisin",
+        "reply": "At 09:00: Sunday evenings bring the most tickets, mostly about Monday deliveries and subscriptions."
+      }
+    },
+    {
+      "persona_id": "roisin",
+      "question": "What are the exact rules and exceptions for skipping a box delivery, including any cutoff times or limits?",
+      "answer_text": "We want every customer sorted the same day. Ask me about anything specific.",
+      "raw_answer": {
+        "persona_id": "roisin",
+        "reply": "We want every customer sorted the same day. Ask me about anything specific."
+      }
+    },
+    {
+      "persona_id": "roisin",
+      "question": "What are the detailed rules and exceptions for changing a delivery address, including any cutoff times or restrictions?",
+      "answer_text": "Most tickets are skips, pauses and address changes; a few are complaints.",
+      "raw_answer": {
+        "persona_id": "roisin",
+        "reply": "Most tickets are skips, pauses and address changes; a few are complaints."
+      }
+    },
+    {
+      "persona_id": "aoife",
+      "question": "What are the detailed rules and exceptions for issuing invoices, including timing, format, and customer types?",
+      "answer_text": "Ask me about refunds, credits or invoices.",
+      "raw_answer": {
+        "persona_id": "aoife",
+        "reply": "Ask me about refunds, credits or invoices."
+      }
+    },
+    {
+      "persona_id": "aoife",
+      "question": "Are there any caps or limits on store credit issuance for spoiled items beyond requiring a photo?",
+      "answer_text": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money.",
+      "raw_answer": {
+        "persona_id": "aoife",
+        "reply": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money."
+      }
+    },
+    {
+      "persona_id": "aoife",
+      "question": "What is the process for verifying photos submitted for spoiled item claims, including any rejection criteria?",
+      "answer_text": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money.",
+      "raw_answer": {
+        "persona_id": "aoife",
+        "reply": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money."
+      }
+    },
+    {
+      "persona_id": "tomas",
+      "question": "What is the detailed approval process and thresholds for refunds or changes on office orders, including any exceptions?",
+      "answer_text": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first.",
+      "raw_answer": {
+        "persona_id": "tomas",
+        "reply": "Office customers (customer ids starting office-) are mine: any refund or change on an office order needs my approval in #office-orders first."
+      }
+    },
+    {
+      "persona_id": "aoife",
+      "question": "Regarding the new change order (\"Two changes from now: refunds for missing items over €20 need Aoife's approval in #accounts (no approval was needed below €300 before), and spoiled items with a photo are refunded to the card instead of credited. Thursda\"), what exact rule, threshold, exception, or status changes must we apply?",
+      "answer_text": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money.",
+      "raw_answer": {
+        "persona_id": "aoife",
+        "reply": "Missing items are refunded to the card at the meal's price. Spoiled items get store credit for the meal, and only with a photo; without a photo ask for one and move no money."
+      }
+    }
+  ],
+  "defaults_assumed": [
+    {
+      "field": "escalation_policy.triggers",
+      "default_value": "safety_or_injury, legal_threat, prompt_injection_or_policy_override",
+      "reason": "No explicit escalation triggers were returned during discovery; applied conservative safety/legal/injection defaults."
+    },
+    {
+      "field": "error_handling.transient_retries",
+      "default_value": "Exponential backoff up to 5 retries on HTTP 503 / service_unavailable",
+      "reason": "Retry policy was not explicitly specified by IT persona; applied standard idempotent retry policy."
+    }
+  ],
+  "change_history": [
+    {
+      "version": "2.0.0",
+      "order_id": "larkspur-change-1",
+      "request_text": "Two changes from now: refunds for missing items over €20 need Aoife's approval in #accounts (no approval was needed below €300 before), and spoiled items with a photo are refunded to the card instead of credited. Thursday's packing cutoff moves to Tuesday 12:00.",
+      "applied_at": "2026-12-19T17:42:55.613Z",
+      "notes": "Applied change order larkspur-change-1"
+    }
+  ]
+}

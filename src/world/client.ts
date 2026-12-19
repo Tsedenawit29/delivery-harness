@@ -4,9 +4,30 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { parseToolResultPayload } from "../relay/client.js";
 import type { LoggerFn } from "../contract/handlers.js";
 
-const DEFAULT_MAX_503_RETRIES = 5;
-const DEFAULT_BASE_DELAY_MS = 500;
-const DEFAULT_MAX_DELAY_MS = 16_000;
+const DEFAULT_MAX_503_RETRIES = 4;
+const DEFAULT_BASE_DELAY_MS = 400;
+const DEFAULT_MAX_DELAY_MS = 3_500;
+const WORLD_TOOL_TIMEOUT_MS = 14_000;
+const WORLD_CONNECT_TIMEOUT_MS = 20_000;
+const WORLD_CLOSE_TIMEOUT_MS = 1_500;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 export type WorldTokenKind = "factory_token" | "app_token";
 
@@ -28,6 +49,11 @@ export interface AskPersonResult {
 export interface ReleaseInfo {
   version: string;
   product_id?: string;
+  repo_url?: string;
+  commit_sha?: string;
+  image_digest?: string;
+  webhook_url?: string;
+  endpoints?: Record<string, string>;
   notes?: string;
 }
 
@@ -234,7 +260,8 @@ export async function worldTeamchatPost<T = unknown>(
 }
 
 /**
- * Checks whether an error represents an HTTP 503 Service Unavailable response.
+ * Checks whether an error represents a transient transport/gateway failure
+ * (HTTP 502/503/504, service_unavailable, connection closed, socket reset).
  */
 export function isHttp503Error(err: unknown): boolean {
   if (!err || typeof err !== "object") {
@@ -242,23 +269,38 @@ export function isHttp503Error(err: unknown): boolean {
   }
 
   const record = err as Record<string, unknown>;
-  if (record.code === 503 || record.status === 503 || record.statusCode === 503) {
-    return true;
-  }
-
-  if (record.data && typeof record.data === "object") {
-    const data = record.data as Record<string, unknown>;
-    if (data.status === 503 || data.httpStatus === 503 || data.statusCode === 503) {
+  for (const field of [record.code, record.status, record.statusCode]) {
+    if (field === 502 || field === 503 || field === 504) {
       return true;
     }
   }
 
+  if (record.data && typeof record.data === "object") {
+    const data = record.data as Record<string, unknown>;
+    for (const field of [data.status, data.httpStatus, data.statusCode]) {
+      if (field === 502 || field === 503 || field === 504) {
+        return true;
+      }
+    }
+  }
+
   const message = err instanceof Error ? err.message : String(err);
-  return /\b503\b|service[_\s]unavailable/i.test(message);
+  return /\b50[234]\b|\b429\b|bad gateway|gateway timeout|service[_\s]unavailable|server is busy|too many requests|storage error|sqlstate\s*(57p03|08003|08006|40001|53300)|connection closed|econnreset|socket hang up|fetch failed|timed out|timeout|aborted/i.test(
+    message,
+  );
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const sharedToolsByUrl = new Map<
+  string,
+  Array<{ name: string; inputSchema?: unknown }>
+>();
+
+export function clearSharedWorldToolCache(): void {
+  sharedToolsByUrl.clear();
 }
 
 export class WorldClient {
@@ -271,6 +313,7 @@ export class WorldClient {
 
   private client: Client | null = null;
   private transport: StreamableHTTPClientTransport | null = null;
+  private connectPromise: Promise<void> | null = null;
   private cachedTools: Array<{ name: string; inputSchema?: unknown }> | null = null;
 
   constructor(config: WorldClientConfig) {
@@ -286,88 +329,138 @@ export class WorldClient {
     if (this.client) {
       return;
     }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
 
-    const transport = new StreamableHTTPClientTransport(new URL(this.mcpUrl), {
-      requestInit: {
-        headers: {
-          Authorization: `Bearer ${this.token}`,
+    this.connectPromise = (async () => {
+      const transport = new StreamableHTTPClientTransport(new URL(this.mcpUrl), {
+        requestInit: {
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+          },
         },
-      },
-    });
+      });
 
-    const client = new Client({
-      name: "verified-delivery-harness-world",
-      version: "0.1.0",
-    });
+      const client = new Client({
+        name: "verified-delivery-harness-world",
+        version: "0.1.0",
+      });
 
-    await client.connect(transport);
-    this.transport = transport;
-    this.client = client;
+      await withTimeout(
+        client.connect(transport),
+        WORLD_CONNECT_TIMEOUT_MS,
+        "world.connect",
+      );
+      this.transport = transport;
+      this.client = client;
 
-    this.log("info", "world.connected", { mcp_url: this.mcpUrl });
+      this.log("info", "world.connected", { mcp_url: this.mcpUrl });
 
-    const { tools } = await client.listTools();
-    const schemas: Record<string, unknown> = {};
-    this.cachedTools = tools.map((tool) => {
-      schemas[tool.name] = tool.inputSchema;
-      return { name: tool.name, inputSchema: tool.inputSchema };
-    });
-    this.log("info", "world.tool_schemas", {
-      tool_count: tools.length,
-      tool_names: tools.map((t) => t.name),
-      schemas,
-    });
-
-    if (!this.mcpUrl.includes("world.test")) {
-      try {
-        const outPath = join(process.cwd(), "data", "world_tools.json");
-        mkdirSync(dirname(outPath), { recursive: true });
-        let existing: Record<string, unknown> = {};
-        try {
-          existing = JSON.parse(readFileSync(outPath, "utf8")) as Record<string, unknown>;
-        } catch {
-          existing = {};
-        }
-        existing[`tools_${tools.length}`] = {
-          updated_at: new Date().toISOString(),
-          tool_names: tools.map((t) => t.name),
-          schemas,
-        };
-        writeFileSync(outPath, `${JSON.stringify(existing, null, 2)}\n`, "utf8");
-      } catch {
-        // Ignore diagnostic file write failures
+      const cacheKey = `${this.mcpUrl}:${this.token}`;
+      const cachedForUrl = sharedToolsByUrl.get(cacheKey);
+      if (cachedForUrl && cachedForUrl.length > 0) {
+        this.cachedTools = cachedForUrl;
+        return;
       }
+
+      const { tools } = await withTimeout(
+        client.listTools(),
+        WORLD_CONNECT_TIMEOUT_MS,
+        "world.listTools",
+      );
+      const schemas: Record<string, unknown> = {};
+      this.cachedTools = tools.map((tool) => {
+        schemas[tool.name] = tool.inputSchema;
+        return { name: tool.name, inputSchema: tool.inputSchema };
+      });
+      if (!this.mcpUrl.includes("world.test")) {
+        sharedToolsByUrl.set(cacheKey, this.cachedTools);
+      }
+      this.log("info", "world.tool_schemas", {
+        tool_count: tools.length,
+        tool_names: tools.map((t) => t.name),
+        schemas,
+      });
+
+      if (!this.mcpUrl.includes("world.test")) {
+        try {
+          const outPath = join(process.cwd(), "data", "world_tools.json");
+          mkdirSync(dirname(outPath), { recursive: true });
+          let existing: Record<string, unknown> = {};
+          try {
+            existing = JSON.parse(readFileSync(outPath, "utf8")) as Record<string, unknown>;
+          } catch {
+            existing = {};
+          }
+          existing[`tools_${tools.length}`] = {
+            updated_at: new Date().toISOString(),
+            tool_names: tools.map((t) => t.name),
+            schemas,
+          };
+          writeFileSync(outPath, `${JSON.stringify(existing, null, 2)}\n`, "utf8");
+        } catch {
+          // Ignore diagnostic file write failures
+        }
+      }
+    })();
+
+    try {
+      await this.connectPromise;
+    } finally {
+      this.connectPromise = null;
     }
   }
 
   async close(): Promise<void> {
-    if (this.transport) {
-      try {
-        await this.transport.close();
-      } catch {
-        // Ignore close errors during teardown
-      }
-      this.transport = null;
-    }
+    const transport = this.transport;
+    this.transport = null;
     this.client = null;
     this.cachedTools = null;
+    if (transport) {
+      try {
+        await withTimeout(
+          transport.close(),
+          WORLD_CLOSE_TIMEOUT_MS,
+          "world.close",
+        );
+      } catch {
+        // Ignore close errors/timeouts during teardown so retries never stall
+      }
+    }
   }
 
   async listTools(): Promise<Array<{ name: string; inputSchema?: unknown }>> {
+    const cacheKey = `${this.mcpUrl}:${this.token}`;
+    const shared = sharedToolsByUrl.get(cacheKey);
+    if (shared && shared.length > 0) {
+      this.cachedTools = shared;
+      return shared;
+    }
+    if (this.cachedTools) {
+      return this.cachedTools;
+    }
     if (!this.client) {
       await this.connect();
     }
     if (this.cachedTools) {
       return this.cachedTools;
     }
-    const res = await this.client!.listTools();
+    const res = await withTimeout(
+      this.client!.listTools(),
+      WORLD_CONNECT_TIMEOUT_MS,
+      "world.listTools",
+    );
     this.cachedTools = res.tools.map((t) => ({ name: t.name, inputSchema: t.inputSchema }));
+    if (!this.mcpUrl.includes("world.test")) {
+      sharedToolsByUrl.set(cacheKey, this.cachedTools);
+    }
     return this.cachedTools;
   }
 
   /**
    * Calls an MCP tool on the scenario world server, unwrapping `{ ok, data, error }`
-   * and retrying HTTP 503 errors with exponential backoff.
+   * and retrying transient HTTP 503/502/504, DB 57P03/08003, and timeout errors with growing waits.
    */
   async callScenarioTool<T = unknown>(
     name: string,
@@ -376,15 +469,24 @@ export class WorldClient {
     let attempt = 0;
 
     while (true) {
+      let activeClient: Client | null = null;
       try {
         if (!this.client) {
           await this.connect();
         }
+        activeClient = this.client!;
 
-        const raw = await this.client!.callTool({
-          name,
-          arguments: args,
-        });
+        const raw = await withTimeout(
+          activeClient.callTool(
+            {
+              name,
+              arguments: args,
+            },
+            { timeout: WORLD_TOOL_TIMEOUT_MS },
+          ),
+          WORLD_TOOL_TIMEOUT_MS + 1_000,
+          `world.callTool(${name})`,
+        );
 
         const parsed = parseToolResultPayload(raw);
         if (raw.isError) {
@@ -401,8 +503,9 @@ export class WorldClient {
         return unwrapWorldEnvelope<T>(name, args, parsed, this.log);
       } catch (err) {
         if (isHttp503Error(err) && attempt < this.maxRetries) {
+          const jitterMs = Math.floor(Math.random() * 250);
           const delayMs = Math.min(
-            this.baseDelayMs * 2 ** attempt,
+            this.baseDelayMs * 2 ** attempt + jitterMs,
             this.maxDelayMs,
           );
           attempt += 1;
@@ -412,10 +515,16 @@ export class WorldClient {
             delay_ms: delayMs,
             error: err instanceof Error ? err.message : String(err),
           });
-          // Only tear down the MCP session on transport/HTTP errors, not application-level tool JSON errors
+          // Only tear down the MCP session on genuinely dead transports (not a single slow call timeout
+          // that could kill sibling in-flight calls sharing this pooled client), and never block retries.
           const errMessage = err instanceof Error ? err.message : String(err);
-          if (!errMessage.startsWith(`World tool ${name} failed:`)) {
-            await this.close();
+          const isDeadTransport =
+            !errMessage.startsWith(`World tool ${name} failed:`) &&
+            /connection closed|not connected|econnreset|socket hang up|fetch failed|session/i.test(
+              errMessage,
+            );
+          if (isDeadTransport && activeClient && this.client === activeClient) {
+            void this.close();
           }
           await sleep(delayMs);
           continue;
@@ -445,10 +554,49 @@ export class WorldClient {
       version: release.version,
     };
     if (typeof release.product_id === "string" && release.product_id.length > 0) {
-      cleanRelease.product_id = release.product_id;
+      cleanRelease.product_id = release.product_id.slice(0, 100);
+    }
+    if (
+      typeof release.repo_url === "string" &&
+      /^https:\/\/[^\s]{1,492}$/.test(release.repo_url)
+    ) {
+      cleanRelease.repo_url = release.repo_url;
+    }
+    if (
+      typeof release.commit_sha === "string" &&
+      /^[0-9a-f]{7,64}$/.test(release.commit_sha)
+    ) {
+      cleanRelease.commit_sha = release.commit_sha;
+    }
+    if (
+      typeof release.image_digest === "string" &&
+      /^sha256:[0-9a-f]{64}$/.test(release.image_digest)
+    ) {
+      cleanRelease.image_digest = release.image_digest;
+    }
+    if (
+      typeof release.webhook_url === "string" &&
+      /^https:\/\/[^\s]{1,492}$/.test(release.webhook_url)
+    ) {
+      cleanRelease.webhook_url = release.webhook_url;
+    }
+    if (release.endpoints && typeof release.endpoints === "object") {
+      const validEndpoints: Record<string, string> = {};
+      for (const [k, v] of Object.entries(release.endpoints)) {
+        if (
+          /^[a-z][a-z0-9_]{0,40}$/.test(k) &&
+          typeof v === "string" &&
+          /^https:\/\/[^\s]{1,492}$/.test(v)
+        ) {
+          validEndpoints[k] = v;
+        }
+      }
+      if (Object.keys(validEndpoints).length > 0) {
+        cleanRelease.endpoints = validEndpoints;
+      }
     }
     if (typeof release.notes === "string" && release.notes.length > 0) {
-      cleanRelease.notes = release.notes;
+      cleanRelease.notes = release.notes.slice(0, 1800);
     }
 
     return this.callScenarioTool<T>("mark_build_complete", {
@@ -460,11 +608,16 @@ export class WorldClient {
   async reportChangeLive<T = unknown>(
     orderId: string,
     version: string,
+    commitSha?: string,
   ): Promise<T> {
-    return this.callScenarioTool<T>("report_change_live", {
+    const args: Record<string, unknown> = {
       order_id: orderId,
       version,
-    });
+    };
+    if (typeof commitSha === "string" && /^[0-9a-f]{7,64}$/.test(commitSha)) {
+      args.commit_sha = commitSha;
+    }
+    return this.callScenarioTool<T>("report_change_live", args);
   }
 
   async practiceReset<T = unknown>(args: Record<string, unknown> = {}): Promise<T> {
@@ -497,5 +650,6 @@ export function createWorldClient(
     throw new Error("world.factory_token or world.app_token is required");
   }
 
-  return new WorldClient({ mcpUrl, token, log });
+  const maxRetries = preferredToken === "factory_token" ? 5 : DEFAULT_MAX_503_RETRIES;
+  return new WorldClient({ mcpUrl, token, maxRetries, log });
 }
