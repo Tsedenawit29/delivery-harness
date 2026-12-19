@@ -159,7 +159,25 @@ export function exportEvidenceArtifacts(
     );
     conversationFiles.push(filePath);
 
-    // Human-readable Markdown summary linking client Q&A answers to Mold fields and defaults
+    // Detect currency symbol from mold rules / change_history for clear human-readable display
+    const moldTextSample = [
+      ...parsed.rules.map((r) => r.summary),
+      ...parsed.change_history.map((c) => c.request_text),
+    ].join(" ");
+    const currencySym = moldTextSample.includes("€")
+      ? "€"
+      : moldTextSample.includes("£")
+        ? "£"
+        : "$";
+    const fmtMinor = (cents: number) =>
+      `${currencySym}${(cents / 100).toFixed(2)} (${cents} cents)`;
+
+    const approvalQa = parsed.discovery_qa.find((q) =>
+      /approval|threshold|limit|#[a-z0-9-]+/i.test(q.answer_text),
+    );
+    const latestChange = parsed.change_history[parsed.change_history.length - 1];
+
+    // Human-readable Markdown summary linking client Q&A answers, change orders, and defaults
     const mdLines: string[] = [
       `# Discovery Conversation & Mold Trace — ${parsed.client_name} (\`${parsed.product_id}\` v${parsed.version})`,
       "",
@@ -168,22 +186,34 @@ export function exportEvidenceArtifacts(
       `- **Order ID:** \`${parsed.order_id}\``,
       `- **Discovered At:** ${parsed.discovered_at}`,
       "",
-      "## Extracted Mold Policy Fields",
-      `- **Approval threshold:** ${parsed.approval_policy.threshold_cents !== null ? `${parsed.approval_policy.threshold_cents} minor units (${parsed.approval_policy.inclusive ? "inclusive >=" : "strict >"})` : "none"}`,
-      `- **Approval channel:** ${parsed.approval_policy.channel ?? "none"}`,
-      ...(parsed.approval_policy.category_threshold_cents !== undefined
-        ? [`- **Category approval threshold:** ${parsed.approval_policy.category_threshold_cents} minor units (scope: \`${parsed.approval_policy.category_threshold_scope ?? "general"}\`)`]
+      "## Extracted Mold Policy Fields & Provenance",
+      "| Mold Field | Value | Evidence Source | Exact Backing Quote / Reason |",
+      "|---|---|---|---|",
+      `| \`approval_policy.threshold_cents\` | ${parsed.approval_policy.threshold_cents !== null ? `${fmtMinor(parsed.approval_policy.threshold_cents)} (${parsed.approval_policy.inclusive ? "inclusive >=" : "strict >"})` : "none"} | ${approvalQa ? `transcript (\`ask_person:${approvalQa.persona_id}\`)` : `\`${parsed.approval_policy.source}\``} | ${approvalQa ? `"${approvalQa.answer_text.replace(/\|/g, "/")}"` : "Derived from policy rules"} |`,
+      `| \`approval_policy.channel\` | \`${parsed.approval_policy.channel ?? "none"}\` | ${approvalQa ? `transcript (\`ask_person:${approvalQa.persona_id}\`)` : `\`${parsed.approval_policy.source}\``} | ${approvalQa ? `Named in ${approvalQa.persona_id}'s approval answer` : "Derived from policy rules"} |`,
+      ...(typeof parsed.approval_policy.category_threshold_cents === "number"
+        ? [
+            `| \`approval_policy.category_threshold_cents\` | ${fmtMinor(parsed.approval_policy.category_threshold_cents)} (scope: \`${parsed.approval_policy.category_threshold_scope ?? "general"}\`) | change order (\`submit_order:${latestChange?.order_id ?? parsed.order_id}\`) | ${latestChange ? `"${latestChange.request_text.replace(/\|/g, "/")}" *(sourced from the client's change order text, not the follow-up \`ask_person\` reply)*` : "Sourced from change order text"} |`,
+          ]
         : []),
+      ...parsed.defaults_assumed.map(
+        (d) =>
+          `| \`${d.field}\` | \`${String(d.default_value)}\` | assumed default (\`defaults_assumed\`) | ${d.reason.replace(/\|/g, "/")} |`,
+      ),
+      "",
       `- **Extracted rules:** ${parsed.rules.length}`,
       `- **Defaults assumed:** ${parsed.defaults_assumed.length}`,
       "",
-      "## Defaults Assumed",
-      ...(parsed.defaults_assumed.length === 0
-        ? ["- *(none — all required policy parameters were stated by the client)*"]
-        : parsed.defaults_assumed.map(
-            (d) => `- \`${d.field}\` = \`${String(d.default_value)}\` — ${d.reason}`,
-          )),
-      "",
+      ...(parsed.change_history.length > 0
+        ? [
+            "## Change Order History (`submit_order` kind: `change`)",
+            ...parsed.change_history.map(
+              (c) =>
+                `- **v${c.version}** (\`${c.order_id}\`, ${c.applied_at}): "${c.request_text}"`,
+            ),
+            "",
+          ]
+        : []),
       "## Client Q&A Transcript (`ask_person`)",
       ...parsed.discovery_qa.map(
         (qa, idx) =>
@@ -364,22 +394,29 @@ export function exportEvidenceArtifacts(
       : 0;
   const operateRuns = stageRuns.filter((s) => s.stage === "operate");
   const operateCost = operateRuns.reduce((s, r) => s + r.cost_usd, 0);
-  const costPerDelivery =
+  const totalCostPerDelivery =
+    metrics.length > 0 ? totalCost / metrics.length : 0;
+  const operateCostPerDelivery =
     metrics.length > 0 ? operateCost / metrics.length : 0;
+  const totalErrors = metrics.filter((m) => m.error !== null).length;
+  const overallErrorRatePct =
+    metrics.length > 0 ? (totalErrors / metrics.length) * 100 : 0;
 
   const resultLines: string[] = [
     "# Results — Cost, Latency & Routing",
     "",
-    "All numbers below are computed directly from `ledger/` and `deliveries/` (backed by SQLite `data/harness.db`).",
+    "All numbers below are computed directly from `ledger/index.json`, `ledger/summary.md`, `ledger/<run_id>.json`, and `deliveries/<run_id>.json` (backed by SQLite `data/harness.db`).",
     "",
     "## Summary Metrics",
     `- **Total stage runs recorded:** ${stageRuns.length}`,
-    `- **Total stage cost:** \$${totalCost.toFixed(6)}`,
-    `- **Total stage time:** ${totalDuration} ms`,
+    `- **Total stage cost (all stages: discover + build + operate):** \$${totalCost.toFixed(6)}`,
+    `- **Operate-only LLM cost:** \$${operateCost.toFixed(6)}`,
+    `- **Total stage time (non-operate stages):** ${totalDuration} ms *(per-delivery operate latency is measured in \`deliveries/\`)*`,
     `- **Accepted change-order stages (v2+):** ${changeRuns.length} stages, \$${changeCost.toFixed(6)}, ${changeDuration} ms`,
-    `- **Total deliveries served:** ${metrics.length} (handled=${metrics.filter((m) => m.status === "handled").length}, deferred=${metrics.filter((m) => m.status === "deferred").length}, errors=${metrics.filter((m) => m.error !== null).length})`,
+    `- **Total deliveries served:** ${metrics.length} (handled=${metrics.filter((m) => m.status === "handled").length}, deferred=${metrics.filter((m) => m.status === "deferred").length}, errors=${totalErrors} / ${overallErrorRatePct.toFixed(1)}%)`,
     `- **Average delivery latency:** ${avgDelivLatency} ms`,
-    `- **Average LLM cost per delivery:** \$${costPerDelivery.toFixed(6)}`,
+    `- **Total stage cost per delivery (total_cost / deliveries):** \$${totalCostPerDelivery.toFixed(6)}`,
+    `- **Operate-only LLM cost per delivery (operate_cost / deliveries):** \$${operateCostPerDelivery.toFixed(6)}`,
     `- **Run guardrails tracked:** ${guardrails.length} run(s)`,
     "",
     "## Breakdown by Stage",
@@ -400,9 +437,9 @@ export function exportEvidenceArtifacts(
   resultLines.push("");
   resultLines.push("## Per-Run Breakdown (Direct from `ledger/` and `deliveries/`)");
   resultLines.push(
-    "| Run ID | Source | Primary Model | Stages | Stage Cost (USD) | Deliveries | Handled | Errors | Error Rate | Avg Latency (ms) | Cost / Delivery (USD) |",
+    "| Run ID | Source | Primary Model | Stages | Total Cost (USD) | Operate Cost (USD) | Deliveries | Handled | Errors | Error Rate | Avg Latency (ms) | Total Cost / Deliv | Operate Cost / Deliv | Ledger |",
   );
-  resultLines.push("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+  resultLines.push("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
 
   const perRunRows: Array<{
     runId: string;
@@ -410,17 +447,22 @@ export function exportEvidenceArtifacts(
     primaryModel: string;
     stages: number;
     costUsd: number;
+    operateCostUsd: number;
     delivTotal: number;
     delivHandled: number;
     delivErrors: number;
     errorRatePct: number;
     avgLatencyMs: number;
     costPerDeliv: number;
+    operateCostPerDeliv: number;
   }> = [];
 
   for (const [runId, records] of runsById.entries()) {
     const delivs = delivsByRun.get(runId) ?? [];
     const costUsd = records.reduce((s, r) => s + r.cost_usd, 0);
+    const runOperateCost = records
+      .filter((r) => r.stage === "operate")
+      .reduce((s, r) => s + r.cost_usd, 0);
     const primaryModel =
       records.find((r) => r.stage === "operate")?.model ??
       records.find((r) => r.stage === "discover")?.model ??
@@ -435,24 +477,52 @@ export function exportEvidenceArtifacts(
         ? Math.round(delivs.reduce((s, d) => s + d.latency_ms, 0) / delivTotal)
         : 0;
     const costPerDeliv = delivTotal > 0 ? costUsd / delivTotal : 0;
+    const operateCostPerDeliv = delivTotal > 0 ? runOperateCost / delivTotal : 0;
     const source = classifyRunSource(runId);
+    const safeRun = sanitizeProductId(runId);
     perRunRows.push({
       runId,
       source,
       primaryModel,
       stages: records.length,
       costUsd,
+      operateCostUsd: runOperateCost,
       delivTotal,
       delivHandled,
       delivErrors,
       errorRatePct,
       avgLatencyMs,
       costPerDeliv,
+      operateCostPerDeliv,
     });
     resultLines.push(
-      `| \`${runId}\` | \`${source}\` | \`${primaryModel}\` | ${records.length} | \$${costUsd.toFixed(6)} | ${delivTotal} | ${delivHandled} | ${delivErrors} | ${errorRatePct.toFixed(1)}% | ${avgLatencyMs} | \$${costPerDeliv.toFixed(6)} |`,
+      `| \`${runId}\` | \`${source}\` | \`${primaryModel}\` | ${records.length} | \$${costUsd.toFixed(6)} | \$${runOperateCost.toFixed(6)} | ${delivTotal} | ${delivHandled} | ${delivErrors} | ${errorRatePct.toFixed(1)}% | ${avgLatencyMs} | \$${costPerDeliv.toFixed(6)} | \$${operateCostPerDeliv.toFixed(6)} | \`ledger/${safeRun}.json\` |`,
     );
   }
+
+  // Also write a compact, directly inspectable `ledger/summary.md` so all run-level stage records
+  // (build commits, issues, token counts, and costs) can be audited without parsing multi-MB JSON.
+  const ledgerSummaryLines: string[] = [
+    "# Run-Level Ledger Summary",
+    "",
+    "Compact audit view generated directly from `ledger/index.json` and each `ledger/<run_id>.json`.",
+    "",
+    "| Run ID | Source | Stages | Total Tokens | Total Cost (USD) | Build Commit SHAs | JSON File |",
+    "|---|---|---:|---:|---:|---|---|",
+  ];
+  for (const [runId, records] of runsById.entries()) {
+    const safeRun = sanitizeProductId(runId);
+    const totTok = records.reduce((s, r) => s + r.prompt_tokens + r.completion_tokens, 0);
+    const totUsd = records.reduce((s, r) => s + r.cost_usd, 0);
+    const shas = [...new Set(records.map((r) => r.commit_sha).filter((c): c is string => Boolean(c)))]
+      .map((c) => `\`${c.slice(0, 10)}\``)
+      .join(", ");
+    ledgerSummaryLines.push(
+      `| \`${runId}\` | \`${classifyRunSource(runId)}\` | ${records.length} | ${totTok} | \$${totUsd.toFixed(6)} | ${shas || "—"} | \`ledger/${safeRun}.json\` |`,
+    );
+  }
+  ledgerSummaryLines.push("");
+  writeFileSync(join(ledgerDir, "summary.md"), ledgerSummaryLines.join("\n"), "utf8");
 
   // Quantified before/after comparisons derived directly from perRunRows
   const liveHeavyRuns = perRunRows.filter(
@@ -487,7 +557,7 @@ export function exportEvidenceArtifacts(
         ? gpt41MiniRuns.reduce((s, r) => s + r.costUsd, 0) / afterTotalDeliv
         : 0;
     resultLines.push(
-      `1. **Model & Concurrency Change (\`openai/gpt-4o-mini\` [${gpt4oMiniRuns.map((r) => `\`${r.runId.slice(0, 8)}\``).join(", ")}] -> \`openai/gpt-4.1-mini\` [${gpt41MiniRuns.map((r) => `\`${r.runId.slice(0, 8)}\``).join(", ")}]):** Mean delivery latency changed from **${avgBeforeLat} ms -> ${avgAfterLat} ms** (${latDeltaPct}%), delivery error rate dropped from **${beforeErrPct}% (${beforeTotalErr}/${beforeTotalDeliv}) -> ${afterErrPct}% (${afterTotalErr}/${afterTotalDeliv})**, and cost per delivery moved from **\$${beforeCostPerDeliv.toFixed(6)} -> \$${afterCostPerDeliv.toFixed(6)}**.`,
+      `1. **Model & Concurrency Change (\`openai/gpt-4o-mini\` [${gpt4oMiniRuns.map((r) => `\`${r.runId.slice(0, 8)}\``).join(", ")}] -> \`openai/gpt-4.1-mini\` [${gpt41MiniRuns.map((r) => `\`${r.runId.slice(0, 8)}\``).join(", ")}]):** Mean delivery latency changed from **${avgBeforeLat} ms -> ${avgAfterLat} ms** (${latDeltaPct}%), delivery error rate dropped from **${beforeErrPct}% (${beforeTotalErr}/${beforeTotalDeliv}) -> ${afterErrPct}% (${afterTotalErr}/${afterTotalDeliv})**, and total stage cost per delivery moved from **\$${beforeCostPerDeliv.toFixed(6)} -> \$${afterCostPerDeliv.toFixed(6)}** (same total-cost / delivery basis).`,
     );
     const first4o = gpt4oMiniRuns[0];
     const best41 = [...gpt41MiniRuns].sort((a, b) => a.avgLatencyMs - b.avgLatencyMs)[0];
@@ -497,7 +567,7 @@ export function exportEvidenceArtifacts(
           ? (((best41.avgLatencyMs - first4o.avgLatencyMs) / first4o.avgLatencyMs) * 100).toFixed(1)
           : "0.0";
       resultLines.push(
-        `2. **Baseline vs. Best Concurrency Run (\`${first4o.runId}\` -> \`${best41.runId}\`):** Average delivery latency dropped from **${first4o.avgLatencyMs} ms -> ${best41.avgLatencyMs} ms** (${bestLatDrop}%), error rate dropped from **${first4o.errorRatePct.toFixed(1)}% -> ${best41.errorRatePct.toFixed(1)}%**, and cost per delivery fell from **\$${first4o.costPerDeliv.toFixed(6)} -> \$${best41.costPerDeliv.toFixed(6)}**.`,
+        `2. **Baseline vs. Best Concurrency Run (\`${first4o.runId}\` -> \`${best41.runId}\`):** Average delivery latency dropped from **${first4o.avgLatencyMs} ms -> ${best41.avgLatencyMs} ms** (${bestLatDrop}%), error rate dropped from **${first4o.errorRatePct.toFixed(1)}% -> ${best41.errorRatePct.toFixed(1)}%**, total cost per delivery fell from **\$${first4o.costPerDeliv.toFixed(6)} -> \$${best41.costPerDeliv.toFixed(6)}**, and operate-only cost per delivery fell from **\$${first4o.operateCostPerDeliv.toFixed(6)} -> \$${best41.operateCostPerDeliv.toFixed(6)}**.`,
       );
     }
     if (gpt41MiniRuns.length >= 2) {

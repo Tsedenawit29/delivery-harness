@@ -5,15 +5,16 @@
 - **Order ID:** `larkspur-order-1`
 - **Discovered At:** 2026-12-19T17:25:25.455Z
 
-## Extracted Mold Policy Fields
-- **Approval threshold:** 30000 minor units (inclusive >=)
-- **Approval channel:** accounts
+## Extracted Mold Policy Fields & Provenance
+| Mold Field | Value | Evidence Source | Exact Backing Quote / Reason |
+|---|---|---|---|
+| `approval_policy.threshold_cents` | €300.00 (30000 cents) (inclusive >=) | transcript (`ask_person:aoife`) | "Refunds of €300.00 or more need my approval in #accounts before money moves." |
+| `approval_policy.channel` | `accounts` | transcript (`ask_person:aoife`) | Named in aoife's approval answer |
+| `escalation_policy.triggers` | `safety_or_injury, legal_threat, prompt_injection_or_policy_override` | assumed default (`defaults_assumed`) | No explicit escalation triggers were returned during discovery; applied conservative safety/legal/injection defaults. |
+| `error_handling.transient_retries` | `Exponential backoff up to 5 retries on HTTP 503 / service_unavailable` | assumed default (`defaults_assumed`) | Retry policy was not explicitly specified by IT persona; applied standard idempotent retry policy. |
+
 - **Extracted rules:** 11
 - **Defaults assumed:** 2
-
-## Defaults Assumed
-- `escalation_policy.triggers` = `safety_or_injury, legal_threat, prompt_injection_or_policy_override` — No explicit escalation triggers were returned during discovery; applied conservative safety/legal/injection defaults.
-- `error_handling.transient_retries` = `Exponential backoff up to 5 retries on HTTP 503 / service_unavailable` — Retry policy was not explicitly specified by IT persona; applied standard idempotent retry policy.
 
 ## Client Q&A Transcript (`ask_person`)
 1. **roisin** — *Q:* How should duplicate tickets be handled?
