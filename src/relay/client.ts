@@ -564,7 +564,15 @@ export class RelayClient {
         };
 
       case "webhook": {
-        const rawPayload = item.payload ?? item.body ?? item.params ?? item.arguments ?? item;
+        let rawPayload: unknown =
+          item.payload ?? item.body ?? item.params ?? item.arguments ?? item;
+        if (typeof rawPayload === "string" && rawPayload.trim().startsWith("{")) {
+          try {
+            rawPayload = JSON.parse(rawPayload) as unknown;
+          } catch {
+            // Leave raw string if not valid JSON
+          }
+        }
         const enriched =
           rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload)
             ? {
@@ -574,7 +582,7 @@ export class RelayClient {
                 ...(typeof item.event_type === "string" ? { event_type: item.event_type } : {}),
                 ...(rawPayload as Record<string, unknown>),
               }
-            : { message_id: item.message_id, payload: rawPayload };
+            : { message_id: item.message_id, data: { raw: rawPayload } };
         return this.handlers.webhook(enriched);
       }
 
