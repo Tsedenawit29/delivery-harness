@@ -152,6 +152,7 @@ export class RunGuardrails {
     args: Record<string, unknown>;
     tools: ToolSchemaLike[];
     approvalLimitCents?: number | null;
+    approvalLimitInclusive?: boolean;
     approvedOverride?: boolean;
   }): Record<string, unknown> {
     const tool = params.tools.find((t) => t.name === params.toolName);
@@ -181,6 +182,45 @@ export class RunGuardrails {
         continue;
       }
       clean[k] = v;
+    }
+
+    // Normalize common schema constraints (channel leading '#', integer amounts, string maxLength, status enums)
+    if (typeof clean.channel === "string") {
+      clean.channel = clean.channel.trim().replace(/^#/, "");
+    }
+    for (const [k, propDef] of Object.entries(props)) {
+      if (!(k in clean)) continue;
+      const val = clean[k];
+      if (propDef.type === "integer" && typeof val === "number" && !Number.isInteger(val)) {
+        clean[k] = Math.round(val);
+      }
+      if (
+        propDef.type === "string" &&
+        typeof val === "string" &&
+        typeof propDef.maxLength === "number" &&
+        val.length > propDef.maxLength
+      ) {
+        clean[k] = val.slice(0, propDef.maxLength);
+      }
+      if (Array.isArray(propDef.enum) && propDef.enum.length > 0 && !propDef.enum.includes(clean[k])) {
+        if (k === "status" && typeof clean[k] === "string") {
+          const s = (clean[k] as string).toLowerCase();
+          const fallback =
+            /with_person|escalat|waiting|pend|review|hold/.test(s)
+              ? propDef.enum.find((e) => e === "pending" || e === "open")
+              : /solv|clos|done|resolv/.test(s)
+                ? propDef.enum.find((e) => e === "solved" || e === "closed")
+                : undefined;
+          if (fallback !== undefined) {
+            clean[k] = fallback;
+            continue;
+          }
+        }
+        throw new GuardrailError(
+          "schema_validation_failed",
+          `Tool "${params.toolName}" field "${k}" value "${String(clean[k])}" not in enum [${propDef.enum.join(", ")}]`,
+        );
+      }
     }
 
     // Require idempotency_key whenever schema supports it
@@ -220,10 +260,15 @@ export class RunGuardrails {
           : typeof clean.amount_cents === "number"
             ? clean.amount_cents
             : undefined;
-      if (amount !== undefined && amount > params.approvalLimitCents) {
+      const exceeds =
+        amount !== undefined &&
+        (params.approvalLimitInclusive
+          ? amount >= params.approvalLimitCents
+          : amount > params.approvalLimitCents);
+      if (exceeds) {
         throw new GuardrailError(
           "approval_limit_exceeded",
-          `Blocked ${params.toolName} amount=${amount} exceeding approval limit=${params.approvalLimitCents}`,
+          `Blocked ${params.toolName} amount=${amount} exceeding approval limit=${params.approvalLimitCents}${params.approvalLimitInclusive ? " (inclusive)" : ""}`,
         );
       }
     }

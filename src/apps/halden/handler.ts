@@ -58,9 +58,12 @@ export interface HaldenDeliveryParams {
   worldClientFactory?: (world: WorldConfig, log: LoggerFn) => HaldenWorldClient;
 }
 
+const WORLD_POOL_SIZE = 4;
+
 interface PooledClientEntry {
   token: string;
-  client: HaldenWorldClient;
+  clients: HaldenWorldClient[];
+  nextIdx: number;
 }
 
 const worldClientPool = new Map<string, PooledClientEntry>();
@@ -100,7 +103,7 @@ export async function runWithTicketDedup(
 
 export async function closeAllHaldenWorldClients(): Promise<void> {
   for (const entry of worldClientPool.values()) {
-    await entry.client.close();
+    await Promise.allSettled(entry.clients.map((c) => c.close()));
   }
   worldClientPool.clear();
   loggedToolsByRun.clear();
@@ -129,11 +132,14 @@ export async function prewarmRunWorldClient(
   if (existing && existing.token === token) {
     return;
   }
-  const client = createWorldClient(world, "app_token", log);
-  await client.listTools();
-  worldClientPool.set(runId, { token, client });
+  const clients: HaldenWorldClient[] = [];
+  for (let i = 0; i < WORLD_POOL_SIZE; i += 1) {
+    clients.push(createWorldClient(world, "app_token", log));
+  }
+  await clients[0].listTools();
+  worldClientPool.set(runId, { token, clients, nextIdx: 0 });
   if (existing) {
-    void existing.client.close().catch(() => {});
+    void Promise.allSettled(existing.clients.map((c) => c.close()));
   }
 }
 
@@ -149,18 +155,23 @@ export async function getOrCreateRunWorldClient(
 
   const token = getWorldAppToken(world);
   const existing = worldClientPool.get(runId);
-  if (existing && existing.token === token) {
-    return { client: existing.client, managed: true };
+  if (existing && existing.token === token && existing.clients.length > 0) {
+    const client = existing.clients[existing.nextIdx % existing.clients.length];
+    existing.nextIdx = (existing.nextIdx + 1) % existing.clients.length;
+    return { client, managed: true };
   }
 
   if (existing) {
-    await existing.client.close();
+    await Promise.allSettled(existing.clients.map((c) => c.close()));
     worldClientPool.delete(runId);
   }
 
-  const client = createWorldClient(world, "app_token", log);
-  worldClientPool.set(runId, { token, client });
-  return { client, managed: true };
+  const clients: HaldenWorldClient[] = [];
+  for (let i = 0; i < WORLD_POOL_SIZE; i += 1) {
+    clients.push(createWorldClient(world, "app_token", log));
+  }
+  worldClientPool.set(runId, { token, clients, nextIdx: 1 % clients.length });
+  return { client: clients[0], managed: true };
 }
 
 /**

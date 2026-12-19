@@ -5,6 +5,39 @@ export const MAX_REPLY_BYTES = 64 * 1024; // 64 KiB
 const DEFAULT_WAIT_S = 20;
 const INITIAL_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
+const DEFAULT_MAX_CONCURRENT_DELIVERIES = 6;
+
+function isTransientRelayError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b50[234]\b|bad gateway|gateway timeout|service[_\s]unavailable|connection closed|econnreset|socket hang up|fetch failed|not connected|timed out/i.test(
+    msg,
+  );
+}
+
+class ConcurrencyLimiter {
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+
+  constructor(private readonly maxConcurrent: number) {}
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.maxConcurrent) {
+      await new Promise<void>((resolve) => {
+        this.queue.push(resolve);
+      });
+    }
+    this.active += 1;
+    try {
+      return await fn();
+    } finally {
+      this.active -= 1;
+      const next = this.queue.shift();
+      if (next) {
+        next();
+      }
+    }
+  }
+}
 
 export type RelayItemKind = "health" | "call" | "webhook" | "probe";
 
@@ -298,9 +331,13 @@ export class RelayClient {
 
   private client: Client | null = null;
   private transport: StreamableHTTPClientTransport | null = null;
+  private replyClient: Client | null = null;
+  private replyTransport: StreamableHTTPClientTransport | null = null;
+  private replyConnectPromise: Promise<void> | null = null;
   private abortController: AbortController | null = null;
   private replySchema: JsonSchema | undefined = undefined;
   private readonly inFlightReplies = new Set<Promise<void>>();
+  private readonly deliverLimiter: ConcurrencyLimiter;
 
   constructor(config: RelayClientConfig, handlers: ContractHandlers) {
     this.relayUrl = config.relayUrl;
@@ -308,11 +345,21 @@ export class RelayClient {
     this.waitSeconds = config.waitSeconds ?? DEFAULT_WAIT_S;
     this.handlers = handlers;
     this.log = config.log ?? defaultLogger;
+    const envConcurrency = Number.parseInt(
+      process.env.RELAY_MAX_CONCURRENCY ?? "",
+      10,
+    );
+    const maxConcurrent =
+      Number.isFinite(envConcurrency) && envConcurrency > 0 && envConcurrency <= 32
+        ? envConcurrency
+        : DEFAULT_MAX_CONCURRENT_DELIVERIES;
+    this.deliverLimiter = new ConcurrencyLimiter(maxConcurrent);
   }
 
-  async connect(): Promise<void> {
-    await this.disconnect();
-
+  private async createRelaySession(suffix: string): Promise<{
+    client: Client;
+    transport: StreamableHTTPClientTransport;
+  }> {
     const transport = new StreamableHTTPClientTransport(new URL(this.relayUrl), {
       requestInit: {
         headers: {
@@ -322,17 +369,89 @@ export class RelayClient {
     });
 
     const client = new Client({
-      name: "verified-delivery-harness",
+      name: `verified-delivery-harness-${suffix}`,
       version: "0.1.0",
     });
 
     await client.connect(transport);
-    this.transport = transport;
-    this.client = client;
+    return { client, transport };
+  }
+
+  private async ensureReplyClient(): Promise<Client> {
+    if (this.replyClient) {
+      return this.replyClient;
+    }
+    if (this.replyConnectPromise) {
+      await this.replyConnectPromise;
+      if (this.replyClient) {
+        return this.replyClient;
+      }
+    }
+    this.replyConnectPromise = (async () => {
+      const session = await this.createRelaySession("reply");
+      this.replyTransport = session.transport;
+      this.replyClient = session.client;
+    })();
+    try {
+      await this.replyConnectPromise;
+      return this.replyClient!;
+    } finally {
+      this.replyConnectPromise = null;
+    }
+  }
+
+  private async resetReplyClient(): Promise<void> {
+    const transport = this.replyTransport;
+    this.replyTransport = null;
+    this.replyClient = null;
+    if (transport) {
+      try {
+        await transport.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
+  private async callReplyToolWithRetry(
+    name: "endpoint_inbox_ack" | "endpoint_reply",
+    args: Record<string, unknown>,
+  ) {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const client = await this.ensureReplyClient();
+        return await client.callTool(
+          { name, arguments: args },
+          { timeout: 15_000 },
+        );
+      } catch (err) {
+        lastErr = err;
+        if (!isTransientRelayError(err) || attempt === 3) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/connection closed|not connected|session|econnreset/i.test(msg)) {
+          await this.resetReplyClient();
+        }
+        await sleep(300 * 2 ** attempt);
+      }
+    }
+    throw lastErr;
+  }
+
+  async connect(): Promise<void> {
+    await this.disconnectInbox();
+
+    const inboxSession = await this.createRelaySession("inbox");
+    this.transport = inboxSession.transport;
+    this.client = inboxSession.client;
+
+    await this.ensureReplyClient();
 
     this.log("info", "relay.connected", { relay_url: this.relayUrl });
 
-    const { tools } = await client.listTools();
+    const { tools } = await this.client.listTools();
     const targetTools = new Set([
       "endpoint_inbox_next",
       "endpoint_inbox_ack",
@@ -349,16 +468,21 @@ export class RelayClient {
     this.log("info", "relay.tool_schemas", { schemas });
   }
 
-  async disconnect(): Promise<void> {
-    if (this.transport) {
+  private async disconnectInbox(): Promise<void> {
+    const transport = this.transport;
+    this.transport = null;
+    this.client = null;
+    if (transport) {
       try {
-        await this.transport.close();
+        await transport.close();
       } catch {
         // Ignore close errors during teardown/reconnect
       }
-      this.transport = null;
     }
-    this.client = null;
+  }
+
+  async disconnect(): Promise<void> {
+    await Promise.all([this.disconnectInbox(), this.resetReplyClient()]);
   }
 
   stop(): void {
@@ -416,7 +540,8 @@ export class RelayClient {
           backoff_ms: backoffMs,
         });
 
-        await this.disconnect();
+        // Only reset the inbox transport; leave replyClient alive for in-flight replies!
+        await this.disconnectInbox();
         await sleep(backoffMs, signal);
         backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
       }
@@ -454,11 +579,19 @@ export class RelayClient {
             return this.handlers.submitOrder(args);
           case "order_status":
             return this.handlers.orderStatus(args);
-          case "deliver":
-            return await this.handlers.deliver(
-              args,
-              typeof item.run_id === "string" ? item.run_id : undefined,
+          case "deliver": {
+            const deadlineMs =
+              typeof item.deadline_ms === "number" && Number.isFinite(item.deadline_ms)
+                ? item.deadline_ms
+                : undefined;
+            return await this.deliverLimiter.run(() =>
+              this.handlers.deliver(
+                args,
+                typeof item.run_id === "string" ? item.run_id : undefined,
+                deadlineMs,
+              ),
             );
+          }
           case "webhook":
             return this.handlers.webhook(args);
           default:
@@ -472,10 +605,6 @@ export class RelayClient {
   }
 
   private async ackMessage(messageId: string): Promise<void> {
-    if (!this.client) {
-      return;
-    }
-
     const ackArgs = { message_id: messageId };
     this.log("info", "relay.ack_request", {
       tool: "endpoint_inbox_ack",
@@ -483,10 +612,10 @@ export class RelayClient {
     });
 
     try {
-      const ackRes = await this.client.callTool({
-        name: "endpoint_inbox_ack",
-        arguments: ackArgs,
-      });
+      const ackRes = await this.callReplyToolWithRetry(
+        "endpoint_inbox_ack",
+        ackArgs,
+      );
 
       this.log("info", "relay.ack_response", {
         message_id: messageId,
@@ -511,10 +640,6 @@ export class RelayClient {
   }
 
   private async handleAndReply(item: RelayInboxItem): Promise<void> {
-    if (!this.client) {
-      throw new Error("Relay client is not connected");
-    }
-
     const ackPromise = this.ackMessage(item.message_id);
 
     try {
@@ -531,10 +656,10 @@ export class RelayClient {
         arguments: replyArgs,
       });
 
-      const replyRes = await this.client.callTool({
-        name: "endpoint_reply",
-        arguments: replyArgs,
-      });
+      const replyRes = await this.callReplyToolWithRetry(
+        "endpoint_reply",
+        replyArgs,
+      );
 
       this.log("info", "relay.reply_response", {
         message_id: item.message_id,
@@ -577,10 +702,10 @@ export class RelayClient {
         arguments: replyArgs,
       });
 
-      const replyRes = await this.client.callTool({
-        name: "endpoint_reply",
-        arguments: replyArgs,
-      });
+      const replyRes = await this.callReplyToolWithRetry(
+        "endpoint_reply",
+        replyArgs,
+      );
 
       this.log("info", "relay.reply_response", {
         message_id: item.message_id,

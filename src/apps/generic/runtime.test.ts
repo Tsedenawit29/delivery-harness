@@ -289,13 +289,23 @@ describe("RunGuardrails & Generic Friday Client Runtime", () => {
       }),
     ).toThrow(/idempotency_key/);
 
-    // Rejects payout exceeding approval limit
+    // Rejects payout exceeding approval limit (strict and inclusive)
     expect(() =>
       guard.validateToolCall({
         toolName: "claims_payout",
         args: { claim_id: "CL-1", amount: 60000, idempotency_key: "pay:CL-1" },
         tools: FRIDAY_TOOLS,
         approvalLimitCents: 50000,
+      }),
+    ).toThrow(/exceeding approval limit/);
+
+    expect(() =>
+      guard.validateToolCall({
+        toolName: "claims_payout",
+        args: { claim_id: "CL-1", amount: 50000, idempotency_key: "pay:CL-1" },
+        tools: FRIDAY_TOOLS,
+        approvalLimitCents: 50000,
+        approvalLimitInclusive: true,
       }),
     ).toThrow(/exceeding approval limit/);
 
@@ -312,6 +322,218 @@ describe("RunGuardrails & Generic Friday Client Runtime", () => {
     ).toThrow(/not an allowed sandbox\/test-mode host/);
 
     store.close();
+  });
+
+  it("calls dedicated report tool on schedule.packing_report and completes generic approval webhooks", async () => {
+    const store = createStore(":memory:");
+    const calls: Array<{ name: string; args?: Record<string, unknown> }> = [];
+    const boxTools: HaldenWorldTool[] = [
+      {
+        name: "kitchen_get_cutoffs",
+        inputSchema: { type: "object", properties: {}, required: [] },
+      },
+      {
+        name: "kitchen_file_packing_report",
+        inputSchema: {
+          type: "object",
+          properties: {
+            week: { type: "string" },
+            summary: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["week", "summary", "idempotency_key"],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: "payments_refund",
+        inputSchema: {
+          type: "object",
+          properties: {
+            order_id: { type: "string" },
+            amount: { type: "integer" },
+            reason: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["order_id", "amount", "reason", "idempotency_key"],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: "helpdesk_reply",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ticket_id: { type: "string" },
+            text: { type: "string" },
+            idempotency_key: { type: "string" },
+          },
+          required: ["ticket_id", "text", "idempotency_key"],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: "helpdesk_set_status",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ticket_id: { type: "string" },
+            status: { type: "string", enum: ["open", "pending", "solved", "closed"] },
+            idempotency_key: { type: "string" },
+          },
+          required: ["ticket_id", "status", "idempotency_key"],
+          additionalProperties: false,
+        },
+      },
+    ];
+
+    const mockClient: GenericWorldClientLike = {
+      listTools: async () => boxTools,
+      callScenarioTool: (async (name: string, args?: Record<string, unknown>) => {
+        calls.push({ name, args });
+        if (name === "kitchen_get_cutoffs") return { tuesday: "Sunday 18:00" };
+        return { ok: true };
+      }) as GenericWorldClientLike["callScenarioTool"],
+    };
+
+    const prevKey = process.env.LLM_API_KEY;
+    delete process.env.LLM_API_KEY;
+    try {
+      const schedRes = await handleGenericMoldDelivery({
+        store,
+        runId: "run-box-1",
+        productId: "box-desk",
+        requestId: "packing-report-w11",
+        kind: "schedule.packing_report",
+        version: "1.0.0",
+        virtualNow: "2026-03-09T09:00:00Z",
+        payload: { week: "2026-W11" },
+        worldClient: mockClient,
+      });
+
+      expect(schedRes.status).toBe("handled");
+      expect(calls.some((c) => c.name === "kitchen_file_packing_report")).toBe(true);
+      const reportCall = calls.find((c) => c.name === "kitchen_file_packing_report");
+      expect(reportCall?.args?.week).toBe("2026-W11");
+
+      // Now verify generic approval webhook execution
+      store.createOrderIfAbsent({
+        order_id: "box-order-1",
+        run_id: "run-box-1",
+        kind: "new_product",
+        product_id: "box-desk",
+        state: "live",
+        stage: "active",
+        world: { mcp_url: "https://world.test/mcp", app_token: "tok" },
+        release_version: "1.0.0",
+      });
+      store.savePendingApproval({
+        ticket_id: "LK-4",
+        approval_id: "apr_400",
+        order_id: "LKO-4",
+        line_id: "1",
+        amount_cents: 35000,
+        decision: {
+          generic: true,
+          run_id: "run-box-1",
+          product_id: "box-desk",
+          client_name: "Larkspur Pantry",
+          version: "1.0.0",
+          amount_cents: 35000,
+          cited_rules: ["QA-AOIFE-1"],
+          deferred_payout: {
+            tool: "payments_refund",
+            args: { order_id: "LKO-4", amount: 35000, reason: "Approved missing meals" },
+          },
+        },
+      });
+
+      const { handleGenericApprovalWebhook } = await import("./runtime.js");
+      const ok = await handleGenericApprovalWebhook({
+        store,
+        approval_id: "apr_400",
+        run_id: "run-box-1",
+        approved: true,
+        worldClientFactory: () => mockClient,
+      });
+
+      expect(ok).toBe(true);
+      expect(calls.some((c) => c.name === "payments_refund" && c.args?.amount === 35000)).toBe(true);
+      const reply = calls.find((c) => c.name === "helpdesk_reply" && c.args?.ticket_id === "LK-4");
+      expect(String(reply?.args?.text)).toContain("Larkspur Pantry");
+      expect(store.getPendingApproval("apr_400")?.status).toBe("approved");
+    } finally {
+      if (prevKey !== undefined) process.env.LLM_API_KEY = prevKey;
+      store.close();
+    }
+  });
+
+  it("fails closed with zero side effects when helpdesk_get_ticket cannot be loaded", async () => {
+    const store = createStore(":memory:");
+    const sideEffects: string[] = [];
+    const mockClient: GenericWorldClientLike = {
+      listTools: async () => [
+        {
+          name: "helpdesk_get_ticket",
+          inputSchema: {
+            type: "object",
+            properties: { ticket_id: { type: "string" } },
+            required: ["ticket_id"],
+          },
+        },
+        {
+          name: "orders_get",
+          inputSchema: {
+            type: "object",
+            properties: { order_id: { type: "string" } },
+            required: ["order_id"],
+          },
+        },
+        {
+          name: "payments_refund",
+          inputSchema: {
+            type: "object",
+            properties: {
+              order_id: { type: "string" },
+              amount: { type: "integer" },
+              reason: { type: "string" },
+              idempotency_key: { type: "string" },
+            },
+            required: ["order_id", "amount", "reason", "idempotency_key"],
+          },
+        },
+      ],
+      callScenarioTool: (async (name: string) => {
+        if (name === "helpdesk_get_ticket") {
+          throw new Error("502 Bad Gateway");
+        }
+        if (name === "orders_get") {
+          return { order_id: "LKO-8", total: 5900 };
+        }
+        sideEffects.push(name);
+        return { ok: true };
+      }) as GenericWorldClientLike["callScenarioTool"],
+    };
+
+    try {
+      await expect(
+        handleGenericMoldDelivery({
+          store,
+          runId: "run-safety-1",
+          productId: "box-desk",
+          requestId: "LK-8",
+          kind: "ticket.created",
+          version: "1.0.0",
+          virtualNow: "2026-03-09T10:00:00Z",
+          payload: { ticket_id: "LK-8", order_id: "LKO-8" },
+          worldClient: mockClient,
+        }),
+      ).rejects.toThrow(/Refusing to act on LK-8: helpdesk_get_ticket failed/);
+
+      expect(sideEffects).toEqual([]);
+    } finally {
+      store.close();
+    }
   });
 });
 

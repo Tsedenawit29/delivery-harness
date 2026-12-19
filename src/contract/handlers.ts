@@ -1,7 +1,10 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { handleGenericMoldDelivery } from "../apps/generic/runtime.js";
+import {
+  handleGenericApprovalWebhook,
+  handleGenericMoldDelivery,
+} from "../apps/generic/runtime.js";
 import { type ExtractorOptions } from "../apps/halden/extractor.js";
 import {
   fetchWorldPolicyDocs,
@@ -479,7 +482,11 @@ export class ContractHandlers {
    * and `${run_id ?? "no-run"}:${ticket_id}`, otherwise routes to the real Halden Trail handler
    * via the Blue-Green router and caches the response.
    */
-  async deliver(rawInput: unknown, relayRunId?: string): Promise<DeliverResponse> {
+  async deliver(
+    rawInput: unknown,
+    relayRunId?: string,
+    deadlineMs?: number,
+  ): Promise<DeliverResponse> {
     const input = DeliverInputSchema.parse(rawInput);
 
     const runId = input.run_id ?? relayRunId ?? "no-run";
@@ -608,6 +615,7 @@ export class ContractHandlers {
               version: release.version,
               virtualNow,
               payload: payloadObj,
+              deadlineMs,
               worldConfig,
               worldClient: this.haldenWorldClientFactory
                 ? this.haldenWorldClientFactory(worldConfig, this.log)
@@ -661,6 +669,7 @@ export class ContractHandlers {
             version: release.version,
             virtualNow,
             payload: payloadObj,
+            deadlineMs,
             worldConfig,
             worldClient: this.haldenWorldClientFactory
               ? this.haldenWorldClientFactory(worldConfig, this.log)
@@ -1560,16 +1569,48 @@ export class ContractHandlers {
           this.store.updateOrderStatus(orderId, "live", "approved");
         }
         if (approvalId || ticketId) {
-          void handleHaldenApprovalWebhook({
-            store: this.store,
-            log: this.log,
-            approval_id: approvalId,
-            ticket_id: ticketId,
-            order_id: orderId,
-            run_id: runId,
-            approved,
-            worldClientFactory: this.haldenWorldClientFactory,
-          }).catch((err) => {
+          const pendingRecord =
+            (approvalId
+              ? this.store.getPendingApproval(approvalId)
+              : undefined) ??
+            (ticketId
+              ? this.store.getPendingApproval(ticketId)
+              : undefined);
+          let isGenericPending = false;
+          if (pendingRecord) {
+            try {
+              const parsedDec = JSON.parse(pendingRecord.decision_json) as {
+                generic?: boolean;
+              };
+              isGenericPending = parsedDec.generic === true;
+            } catch {
+              isGenericPending = false;
+            }
+          }
+
+          const approvalPromise = isGenericPending
+            ? handleGenericApprovalWebhook({
+                store: this.store,
+                log: this.log,
+                approval_id: approvalId,
+                ticket_id: ticketId,
+                order_id: orderId,
+                run_id: runId,
+                approved,
+                worldClientFactory: this.haldenWorldClientFactory,
+              })
+            : handleHaldenApprovalWebhook({
+                store: this.store,
+                log: this.log,
+                approval_id: approvalId,
+                ticket_id: ticketId,
+                order_id: orderId,
+                run_id: runId,
+                approved,
+                worldClientFactory: this.haldenWorldClientFactory,
+              });
+
+          void approvalPromise.catch((err) => {
             this.log("error", "webhook.approval_handler_failed", {
               approval_id: approvalId ?? null,
               ticket_id: ticketId ?? null,

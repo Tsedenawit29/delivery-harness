@@ -72,6 +72,7 @@ export interface MoldSpec {
   rules: MoldRule[];
   approval_policy: {
     threshold_cents: number | null;
+    inclusive?: boolean;
     channel: string | null;
     blocks_payout: boolean;
     source: string;
@@ -372,16 +373,47 @@ export async function readAllWorldPolicyDocs(
     }
   }
 
+  // Also read zero-argument informational `*_get_*` tools (e.g. kitchen_get_cutoffs)
+  const zeroArgInfoTools = tools.filter(
+    (t) =>
+      t.category === "read" &&
+      t.required_fields.length === 0 &&
+      !/_list$|^list_/i.test(t.name) &&
+      !t.has_idempotency_key,
+  );
+  for (const infoTool of zeroArgInfoTools.slice(0, 6)) {
+    try {
+      const infoRes = await client.callScenarioTool(infoTool.name, {});
+      docs[`info:${infoTool.name}`] =
+        typeof infoRes === "string" ? infoRes : JSON.stringify(infoRes);
+    } catch (err) {
+      log?.("warn", "discovery.info_tool_failed", {
+        tool: infoTool.name,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   return docs;
+}
+
+function isFallbackTopicPrompt(answerText: string): boolean {
+  const lower = answerText.trim().toLowerCase();
+  return (
+    /ask me about\b/.test(lower) ||
+    /what would you like to know\??$/.test(lower) ||
+    /anything specific\.?$/.test(lower)
+  );
 }
 
 /**
  * Generates role-aware discovery questions for any persona (known Halden personas OR
- * completely unknown Friday personas).
+ * completely unknown client personas), incorporating tool names and display_name cues.
  */
 export function buildPersonaQuestions(
   persona: MoldPersona,
   isHalden: boolean,
+  tools: MoldToolSummary[] = [],
 ): string[] {
   const idLower = persona.id.toLowerCase();
   const roleText = `${persona.id} ${persona.role ?? ""} ${persona.display_name ?? ""}`.toLowerCase();
@@ -421,14 +453,30 @@ export function buildPersonaQuestions(
     }
   }
 
-  // Generic unknown-client (Friday scenario) role-aware questions:
+  // Generic unknown-client role-aware questions (short, keyword-rich so topic-matched personas disclose rules):
   const questions: string[] = [...persona.suggested_questions];
+  const toolNames = tools.map((t) => t.name).join(" ");
 
-  if (/finance|billing|payment|account|cfo|treasury|revenue/.test(roleText)) {
+  if (/office|corporate|b2b|account[-_\s]?manager|enterprise|key[-_\s]?account/.test(roleText)) {
     questions.push(
-      "What dollar thresholds or limits require human approval before taking action, and which channel should receive approval requests?",
-      "Are there any caps, fees, taxes, non-refundable amounts, or prior-transaction limits we must enforce?",
-      "What financial actions are strictly forbidden or require waiting for explicit approval first?",
+      "What special rules apply to office customers and corporate accounts compared to regular customers?",
+      "Do office customer cancellations, pauses, skips, refunds, or invoices need special approval or escalation?",
+      "What happens when someone writes in about an office account or asks to change an office order or invoice?",
+      "Are there different cutoffs, limits, or verification rules for office accounts?",
+    );
+  } else if (/kitchen|packing|warehouse|fulfill|chef|cook|logistics|delivery/.test(roleText)) {
+    questions.push(
+      "What are the exact delivery days and packing cutoffs, and what happens if a request arrives after the cutoff?",
+      "What are the rules for meal swaps and declared allergens?",
+      "What must be included in the scheduled packing report and when is it filed?",
+      "How do address changes, skips, pauses, and cancellations interact with kitchen packing cutoffs?",
+    );
+  } else if (/finance|billing|payment|accounts?\b|cfo|treasury|revenue/.test(roleText)) {
+    questions.push(
+      "What refund or credit threshold requires approval, and which channel should receive approval requests?",
+      "What are the exact rules for refunds vs store credit for missing or spoiled items, and when is a photo required?",
+      "What are the rules for invoices, billing discrepancies, fees, or prior-refund caps?",
+      "Are there any accounts or refund types that are handled differently or require approval first?",
     );
   } else if (/it|eng|tech|dev|ops_eng|sre|infra|platform|system/.test(roleText)) {
     questions.push(
@@ -436,12 +484,18 @@ export function buildPersonaQuestions(
       "What exact tool calls, statuses, channel names, and scheduled jobs or background tasks must the app run?",
       "Are there any data quirks, missing fields, or formatting constraints in the APIs we should handle?",
     );
-  } else if (/support|customer|service|desk|policy|compliance|legal|risk/.test(roleText)) {
+  } else if (/support|customer|care|service|desk|policy|compliance|legal|risk/.test(roleText)) {
     questions.push(
-      "What are the exact business rules, time windows, exceptions, and edge cases we must apply to every request?",
-      "Which cases must be escalated to a human team instead of being resolved automatically, and what status or note is required?",
-      "How should customer-facing messages be formatted, signed, and what policy references must they cite?",
+      "What are the rules for skips, pauses, cancellations, and address changes?",
+      "How should duplicate tickets, complaints, escalations, and missing information be handled?",
+      "What should we do when a customer tries to override policy, asks for an exception, or impersonates another customer?",
+      "Which ticket statuses, replies, and policy citations are required when closing or escalating a ticket?",
     );
+    if (/helpdesk_merge/i.test(toolNames)) {
+      questions.push(
+        "When should two tickets be merged using helpdesk_merge, and which ticket is kept?",
+      );
+    }
   } else if (/head|director|lead|manager|vp|owner|ops|operations|chief/.test(roleText)) {
     questions.push(
       "How do you measure success, and what are the most important rules or mistakes we must never make?",
@@ -459,21 +513,55 @@ export function buildPersonaQuestions(
   return questions;
 }
 
-function parseThresholdCents(text: string): number | null {
-  const patterns = [
-    /(?:over|above|exceed(?:s|ing)?|greater than|more than|limit(?: of| is| to| at|:)?|threshold(?: of| is| to| at|:)?|approval(?: above| over| at| to| limit)?)\s*\$?\s*(\d+(?:\.\d{1,2})?)/i,
-    /\$\s*(\d+(?:\.\d{1,2})?)\s*(?:or more|limit|threshold|approval|requires approval|needs approval)/i,
+function parseThresholdInfo(text: string): {
+  cents: number | null;
+  inclusive: boolean;
+} {
+  const currency = "(?:[$€£]|USD\\s*|EUR\\s*|GBP\\s*)?";
+  const patterns: Array<{ re: RegExp; inclusive: boolean }> = [
+    {
+      re: new RegExp(
+        `(?:of\\s+)?(?:[$€£]|USD\\s*|EUR\\s*|GBP\\s*)(\\d+(?:\\.\\d{1,2})?)\\s*(?:or more|and above|or above|or higher|\\+)`,
+        "i",
+      ),
+      inclusive: true,
+    },
+    {
+      re: new RegExp(
+        `(?:at least|>=|starting at)\\s*${currency}(\\d+(?:\\.\\d{1,2})?)`,
+        "i",
+      ),
+      inclusive: true,
+    },
+    {
+      re: new RegExp(
+        `(?:over|above|exceed(?:s|ing)?|greater than|more than|limit(?: of| is| to| at|:)?|threshold(?: of| is| to| at|:)?|approval(?: above| over| at| to| limit)?)\\s*${currency}(\\d+(?:\\.\\d{1,2})?)`,
+        "i",
+      ),
+      inclusive: false,
+    },
+    {
+      re: new RegExp(
+        `(?:[$€£]|USD\\s*|EUR\\s*|GBP\\s*)(\\d+(?:\\.\\d{1,2})?)\\s*(?:limit|threshold|approval|requires approval|needs approval)`,
+        "i",
+      ),
+      inclusive: false,
+    },
   ];
-  for (const re of patterns) {
+  for (const { re, inclusive } of patterns) {
     const match = text.match(re);
     if (match?.[1]) {
-      const dollars = Number.parseFloat(match[1]);
-      if (Number.isFinite(dollars) && dollars > 0 && dollars < 1_000_000) {
-        return Math.round(dollars * 100);
+      const amount = Number.parseFloat(match[1]);
+      if (Number.isFinite(amount) && amount > 0 && amount < 1_000_000) {
+        return { cents: Math.round(amount * 100), inclusive };
       }
     }
   }
-  return null;
+  return { cents: null, inclusive: false };
+}
+
+function parseThresholdCents(text: string): number | null {
+  return parseThresholdInfo(text).cents;
 }
 
 function parseChannelName(text: string, preferApproval = false): string | null {
@@ -648,6 +736,9 @@ export function synthesizeMold(params: {
     addRules(extractRulesFromText(docKey, docBody));
   }
   for (const entry of params.qa) {
+    if (isFallbackTopicPrompt(entry.answer_text)) {
+      continue;
+    }
     const extracted = extractRulesFromText(`qa:${entry.persona_id}`, entry.answer_text);
     if (extracted.length > 0) {
       addRules(extracted);
@@ -672,7 +763,9 @@ export function synthesizeMold(params: {
 
   const defaultsAssumed: MoldDefaultAssumption[] = [];
 
-  let thresholdCents = parseThresholdCents(fullCorpus);
+  const parsedThreshold = parseThresholdInfo(fullCorpus);
+  let thresholdCents = parsedThreshold.cents;
+  const thresholdInclusive = parsedThreshold.inclusive;
   let approvalSource = "discovered";
   if (thresholdCents === null) {
     const hasApprovalTool = params.tools.some((t) => t.category === "approval");
@@ -751,6 +844,7 @@ export function synthesizeMold(params: {
     rules,
     approval_policy: {
       threshold_cents: thresholdCents,
+      inclusive: thresholdInclusive,
       channel,
       blocks_payout: true,
       source: approvalSource,
@@ -777,7 +871,9 @@ export function synthesizeMold(params: {
 async function generateLlmFollowUpQuestions(params: {
   clientName: string;
   requestText: string;
+  brief: string;
   personas: MoldPersona[];
+  tools: MoldToolSummary[];
   policyDocs: Record<string, string>;
   qaSoFar: MoldQAEntry[];
   maxQuestions: number;
@@ -804,26 +900,34 @@ async function generateLlmFollowUpQuestions(params: {
   const validPersonaIds = new Set(params.personas.map((p) => p.id));
   const systemPrompt = [
     "You are an expert requirements-discovery analyst interviewing client stakeholders before building an automated business app.",
-    "Given the brief, policy documents, personas (with roles), and Q&A collected so far, identify the MOST IMPORTANT unasked hidden requirements (exact numeric thresholds, fees, time windows, exceptions, approval rules, escalations, missing-data rules, scheduled jobs, or error/idempotency rules).",
-    `Return ONLY valid JSON: { "questions": [{ "persona_id": string, "question": string }] } with at most ${params.maxQuestions} high-signal, non-duplicate questions (each <= 420 chars) addressed ONLY to valid persona_ids.`,
+    "IMPORTANT: Stakeholders answer specific single-topic keyword questions and often give generic prompts like 'Ask me about X, Y or Z' or 'I look after office customers' when a question is too broad.",
+    "Carefully examine:",
+    "1. Every persona whose answers so far were vague or said 'Ask me about...' or 'What would you like to know?' — ask them focused, short, single-topic questions using the EXACT nouns from their role, display_name, and replies.",
+    "2. Every discovered service tool (e.g., merge, cancel, pause, skip, swap, address update, packing report, invoice, approval) whose exact business rules, exceptions, or edge cases have NOT yet been revealed.",
+    "3. Potential hidden requirements: outdated policy pages, special customer tiers (e.g. office/corporate accounts), duplicate ticket merging, scheduled reports, verification/impersonation/prompt injection, approval thresholds & channels, cutoffs/timezones, and escalation rules.",
+    `Return ONLY valid JSON: { "questions": [{ "persona_id": string, "question": string }] } with up to ${params.maxQuestions} short, focused, non-duplicate single-topic questions (each <= 220 chars) addressed ONLY to valid persona_ids.`,
   ].join("\n");
 
   const userPrompt = JSON.stringify(
     {
       client_name: params.clientName,
       request_text: params.requestText,
+      brief: params.brief.slice(0, 1200),
+      service_tools: params.tools
+        .filter((t) => t.category !== "control")
+        .map((t) => `${t.name}(${t.required_fields.join(",")})`),
       personas: params.personas.map((p) => ({
         id: p.id,
         display_name: p.display_name,
         role: p.role,
       })),
       policy_docs: Object.fromEntries(
-        Object.entries(params.policyDocs).map(([k, v]) => [k, v.slice(0, 1200)]),
+        Object.entries(params.policyDocs).map(([k, v]) => [k, v.slice(0, 900)]),
       ),
       qa_so_far: params.qaSoFar.map((q) => ({
         persona_id: q.persona_id,
         question: q.question,
-        answer: q.answer_text.slice(0, 400),
+        answer: q.answer_text.slice(0, 350),
       })),
     },
     null,
@@ -844,6 +948,7 @@ async function generateLlmFollowUpQuestions(params: {
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(15_000),
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: "user", parts: [{ text: userPrompt }] }],
@@ -877,6 +982,7 @@ async function generateLlmFollowUpQuestions(params: {
           "HTTP-Referer": "https://github.com/verified-delivery-harness",
           "X-Title": "verified-delivery-harness",
         },
+        signal: AbortSignal.timeout(15_000),
         body: JSON.stringify({
           model,
           temperature: 0.1,
@@ -959,10 +1065,23 @@ export async function runGenericDiscovery(params: {
     ? {}
     : await readAllWorldPolicyDocs(params.client, classifiedTools, params.log);
 
-  const maxTotal = params.isContractCheck ? 1 : (params.maxQuestions ?? 36);
+  const maxTotal = params.isContractCheck ? 1 : (params.maxQuestions ?? 44);
   const maxPerPersona = params.isContractCheck
     ? 1
     : (params.maxQuestionsPerPersona ?? 6);
+
+  const viewObj =
+    viewResult && typeof viewResult === "object"
+      ? (viewResult as Record<string, unknown>)
+      : {};
+  const scenarioObj =
+    viewObj.scenario && typeof viewObj.scenario === "object"
+      ? (viewObj.scenario as Record<string, unknown>)
+      : {};
+  const briefText =
+    typeof scenarioObj.instruction_md === "string" && scenarioObj.instruction_md.trim()
+      ? scenarioObj.instruction_md.trim()
+      : params.requestText;
 
   const qa: MoldQAEntry[] = [];
   const askedNormalized = new Set<string>();
@@ -976,11 +1095,11 @@ export async function runGenericDiscovery(params: {
           persona.suggested_questions[0] ??
             "Are there any specific refund limits or special rules we should follow?",
         ]
-      : buildPersonaQuestions(persona, Boolean(params.isHalden));
+      : buildPersonaQuestions(persona, Boolean(params.isHalden), classifiedTools);
 
     let askedThisPersona = 0;
     let lastAnswerNorm = "";
-    let sameAnswerStreak = 0;
+    let sameSubstantiveStreak = 0;
 
     for (const question of candidates) {
       if (totalAsked >= maxTotal || askedThisPersona >= maxPerPersona) break;
@@ -1002,14 +1121,14 @@ export async function runGenericDiscovery(params: {
         askedThisPersona += 1;
 
         const normA = normalizeQuestion(answerText);
-        if (normA && normA === lastAnswerNorm) {
-          sameAnswerStreak += 1;
-          if (sameAnswerStreak >= 1) {
+        if (normA && normA === lastAnswerNorm && !isFallbackTopicPrompt(answerText)) {
+          sameSubstantiveStreak += 1;
+          if (sameSubstantiveStreak >= 1) {
             break;
           }
         } else {
           lastAnswerNorm = normA;
-          sameAnswerStreak = 0;
+          sameSubstantiveStreak = 0;
         }
       } catch (err) {
         params.log?.("warn", "discovery.ask_person_failed", {
@@ -1021,32 +1140,41 @@ export async function runGenericDiscovery(params: {
     }
   }
 
-  // Optional Round 2: LLM-generated targeted follow-up questions to uncover hidden Friday requirements
+  // Up to 2 rounds of LLM-generated targeted follow-up questions to uncover all hidden requirements
   let llmUsage:
     | { promptTokens: number; completionTokens: number; costUsd: number }
     | undefined;
-  const remainingBudget = maxTotal - totalAsked;
   if (
     !params.isContractCheck &&
     params.enableLlmFollowUps !== false &&
-    remainingBudget >= 2 &&
     personas.length > 0
   ) {
-    const followUps = await generateLlmFollowUpQuestions({
-      clientName: params.clientName,
-      requestText: params.requestText,
-      personas,
-      policyDocs,
-      qaSoFar: qa,
-      maxQuestions: Math.min(8, remainingBudget),
-      log: params.log,
-    });
-    if (followUps) {
+    for (let round = 0; round < 2; round += 1) {
+      const remainingBudget = maxTotal - totalAsked;
+      if (remainingBudget < 2) break;
+
+      const followUps = await generateLlmFollowUpQuestions({
+        clientName: params.clientName,
+        requestText: params.requestText,
+        brief: briefText,
+        personas,
+        tools: classifiedTools,
+        policyDocs,
+        qaSoFar: qa,
+        maxQuestions: Math.min(round === 0 ? 12 : 8, remainingBudget),
+        log: params.log,
+      });
+      if (!followUps || followUps.questions.length === 0) break;
+
       llmUsage = {
-        promptTokens: followUps.promptTokens,
-        completionTokens: followUps.completionTokens,
-        costUsd: followUps.costUsd,
+        promptTokens: (llmUsage?.promptTokens ?? 0) + followUps.promptTokens,
+        completionTokens:
+          (llmUsage?.completionTokens ?? 0) + followUps.completionTokens,
+        costUsd: Number(((llmUsage?.costUsd ?? 0) + followUps.costUsd).toFixed(6)),
       };
+
+      let newSubstantiveCount = 0;
+      const prevAnswers = new Set(qa.map((e) => normalizeQuestion(e.answer_text)));
       for (const fq of followUps.questions) {
         if (totalAsked >= maxTotal) break;
         const normQ = normalizeQuestion(fq.question);
@@ -1054,19 +1182,29 @@ export async function runGenericDiscovery(params: {
         askedNormalized.add(normQ);
         try {
           const res = await params.client.askPerson(fq.persona_id, fq.question);
+          const answerText = extractAnswerText(res.answer);
           qa.push({
             persona_id: fq.persona_id,
             question: fq.question,
-            answer_text: extractAnswerText(res.answer),
+            answer_text: answerText,
             raw_answer: res.answer,
           });
           totalAsked += 1;
+          const normA = normalizeQuestion(answerText);
+          if (normA && !prevAnswers.has(normA) && !isFallbackTopicPrompt(answerText)) {
+            prevAnswers.add(normA);
+            newSubstantiveCount += 1;
+          }
         } catch (err) {
           params.log?.("warn", "discovery.llm_followup_ask_failed", {
             persona_id: fq.persona_id,
             error: err instanceof Error ? err.message : String(err),
           });
         }
+      }
+
+      if (newSubstantiveCount === 0) {
+        break;
       }
     }
   }
@@ -1105,8 +1243,13 @@ export function applyChangeOrderToMold(params: {
     ...(params.additionalQa ?? []).map((q) => q.answer_text),
   ].join("\n");
 
+  const parsedChangeThreshold = parseThresholdInfo(changeCorpus);
   const nextThreshold =
-    parseThresholdCents(changeCorpus) ?? params.previous.approval_policy.threshold_cents;
+    parsedChangeThreshold.cents ?? params.previous.approval_policy.threshold_cents;
+  const nextInclusive =
+    parsedChangeThreshold.cents !== null
+      ? parsedChangeThreshold.inclusive
+      : params.previous.approval_policy.inclusive;
   const nextChannel =
     parseChannelName(changeCorpus, true) ?? params.previous.approval_policy.channel;
 
@@ -1142,9 +1285,10 @@ export function applyChangeOrderToMold(params: {
     approval_policy: {
       ...params.previous.approval_policy,
       threshold_cents: nextThreshold,
+      inclusive: nextInclusive,
       channel: nextChannel,
       source:
-        parseThresholdCents(changeCorpus) !== null
+        parsedChangeThreshold.cents !== null
           ? `change:${params.orderId}`
           : params.previous.approval_policy.source,
     },

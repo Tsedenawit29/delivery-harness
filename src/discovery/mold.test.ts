@@ -210,4 +210,60 @@ describe("Dynamic Multi-Persona Discovery & Mold Builder", () => {
     ).toBe(false);
     expect(v2.change_history).toHaveLength(1);
   });
+
+  it("parses Euro inclusive approval thresholds (€300.00 or more) and caches zero-arg info tools", async () => {
+    const mockClient: DiscoveryWorldClientLike = {
+      view: vi.fn(async () => ({
+        scenario: { id: "box-desk", title: "Box Desk", instruction_md: "Handle weekly box tickets." },
+        personas: [
+          { id: "aoife", display_name: "Aoife · Accounts", role: "accounts", suggested_questions: [] },
+          { id: "tomas", display_name: "Tomás · Office accounts", role: "account-manager", suggested_questions: [] },
+        ],
+      })),
+      listTools: vi.fn(async () => [
+        { name: "kitchen_get_cutoffs", inputSchema: { type: "object", properties: {}, required: [] } },
+        { name: "teamchat_request_approval", inputSchema: { type: "object", properties: { channel: { type: "string" } }, required: ["channel"] } },
+      ]),
+      callScenarioTool: vi.fn(async (name: string) => {
+        if (name === "kitchen_get_cutoffs") return { tuesday: "Sunday 18:00" };
+        return {};
+      }) as DiscoveryWorldClientLike["callScenarioTool"],
+      askPerson: vi.fn(async (personaId: string, question: string) => {
+        if (personaId === "aoife" && /threshold|approval/i.test(question)) {
+          return {
+            persona_id: personaId,
+            question,
+            answer: "Refunds of €300.00 or more need my approval in #accounts before money moves.",
+          };
+        }
+        if (personaId === "tomas" && /office/i.test(question)) {
+          return {
+            persona_id: personaId,
+            question,
+            answer: "Office accounts are invoiced monthly and cancellations need Tomás approval.",
+          };
+        }
+        return { persona_id: personaId, question, answer: "Ask me about anything specific." };
+      }),
+    };
+
+    const { mold } = await runGenericDiscovery({
+      client: mockClient,
+      productId: "box-desk",
+      version: "1.0.0",
+      orderId: "box-1",
+      runId: "run-box-1",
+      clientName: "Box Desk",
+      requestText: "Handle boxes",
+      enableLlmFollowUps: false,
+    });
+
+    expect(mold.approval_policy.threshold_cents).toBe(30000);
+    expect(mold.approval_policy.inclusive).toBe(true);
+    expect(mold.approval_policy.channel).toBe("accounts");
+    expect(mold.approval_policy.source).toBe("discovered");
+    expect(mold.policy_docs["info:kitchen_get_cutoffs"]).toContain("Sunday 18:00");
+    expect(mold.rules.some((r) => /Office accounts/i.test(r.summary))).toBe(true);
+    expect(mold.rules.some((r) => /Ask me about anything specific/i.test(r.summary))).toBe(false);
+  });
 });

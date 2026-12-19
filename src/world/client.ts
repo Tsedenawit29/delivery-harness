@@ -239,7 +239,8 @@ export async function worldTeamchatPost<T = unknown>(
 }
 
 /**
- * Checks whether an error represents an HTTP 503 Service Unavailable response.
+ * Checks whether an error represents a transient transport/gateway failure
+ * (HTTP 502/503/504, service_unavailable, connection closed, socket reset).
  */
 export function isHttp503Error(err: unknown): boolean {
   if (!err || typeof err !== "object") {
@@ -247,19 +248,25 @@ export function isHttp503Error(err: unknown): boolean {
   }
 
   const record = err as Record<string, unknown>;
-  if (record.code === 503 || record.status === 503 || record.statusCode === 503) {
-    return true;
-  }
-
-  if (record.data && typeof record.data === "object") {
-    const data = record.data as Record<string, unknown>;
-    if (data.status === 503 || data.httpStatus === 503 || data.statusCode === 503) {
+  for (const field of [record.code, record.status, record.statusCode]) {
+    if (field === 502 || field === 503 || field === 504) {
       return true;
     }
   }
 
+  if (record.data && typeof record.data === "object") {
+    const data = record.data as Record<string, unknown>;
+    for (const field of [data.status, data.httpStatus, data.statusCode]) {
+      if (field === 502 || field === 503 || field === 504) {
+        return true;
+      }
+    }
+  }
+
   const message = err instanceof Error ? err.message : String(err);
-  return /\b503\b|service[_\s]unavailable/i.test(message);
+  return /\b50[234]\b|bad gateway|gateway timeout|service[_\s]unavailable|connection closed|econnreset|socket hang up|fetch failed/i.test(
+    message,
+  );
 }
 
 function sleep(ms: number): Promise<void> {
@@ -276,6 +283,7 @@ export class WorldClient {
 
   private client: Client | null = null;
   private transport: StreamableHTTPClientTransport | null = null;
+  private connectPromise: Promise<void> | null = null;
   private cachedTools: Array<{ name: string; inputSchema?: unknown }> | null = null;
 
   constructor(config: WorldClientConfig) {
@@ -291,71 +299,83 @@ export class WorldClient {
     if (this.client) {
       return;
     }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
 
-    const transport = new StreamableHTTPClientTransport(new URL(this.mcpUrl), {
-      requestInit: {
-        headers: {
-          Authorization: `Bearer ${this.token}`,
+    this.connectPromise = (async () => {
+      const transport = new StreamableHTTPClientTransport(new URL(this.mcpUrl), {
+        requestInit: {
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+          },
         },
-      },
-    });
+      });
 
-    const client = new Client({
-      name: "verified-delivery-harness-world",
-      version: "0.1.0",
-    });
+      const client = new Client({
+        name: "verified-delivery-harness-world",
+        version: "0.1.0",
+      });
 
-    await client.connect(transport);
-    this.transport = transport;
-    this.client = client;
+      await client.connect(transport);
+      this.transport = transport;
+      this.client = client;
 
-    this.log("info", "world.connected", { mcp_url: this.mcpUrl });
+      this.log("info", "world.connected", { mcp_url: this.mcpUrl });
 
-    const { tools } = await client.listTools();
-    const schemas: Record<string, unknown> = {};
-    this.cachedTools = tools.map((tool) => {
-      schemas[tool.name] = tool.inputSchema;
-      return { name: tool.name, inputSchema: tool.inputSchema };
-    });
-    this.log("info", "world.tool_schemas", {
-      tool_count: tools.length,
-      tool_names: tools.map((t) => t.name),
-      schemas,
-    });
+      const { tools } = await client.listTools();
+      const schemas: Record<string, unknown> = {};
+      this.cachedTools = tools.map((tool) => {
+        schemas[tool.name] = tool.inputSchema;
+        return { name: tool.name, inputSchema: tool.inputSchema };
+      });
+      this.log("info", "world.tool_schemas", {
+        tool_count: tools.length,
+        tool_names: tools.map((t) => t.name),
+        schemas,
+      });
 
-    if (!this.mcpUrl.includes("world.test")) {
-      try {
-        const outPath = join(process.cwd(), "data", "world_tools.json");
-        mkdirSync(dirname(outPath), { recursive: true });
-        let existing: Record<string, unknown> = {};
+      if (!this.mcpUrl.includes("world.test")) {
         try {
-          existing = JSON.parse(readFileSync(outPath, "utf8")) as Record<string, unknown>;
+          const outPath = join(process.cwd(), "data", "world_tools.json");
+          mkdirSync(dirname(outPath), { recursive: true });
+          let existing: Record<string, unknown> = {};
+          try {
+            existing = JSON.parse(readFileSync(outPath, "utf8")) as Record<string, unknown>;
+          } catch {
+            existing = {};
+          }
+          existing[`tools_${tools.length}`] = {
+            updated_at: new Date().toISOString(),
+            tool_names: tools.map((t) => t.name),
+            schemas,
+          };
+          writeFileSync(outPath, `${JSON.stringify(existing, null, 2)}\n`, "utf8");
         } catch {
-          existing = {};
+          // Ignore diagnostic file write failures
         }
-        existing[`tools_${tools.length}`] = {
-          updated_at: new Date().toISOString(),
-          tool_names: tools.map((t) => t.name),
-          schemas,
-        };
-        writeFileSync(outPath, `${JSON.stringify(existing, null, 2)}\n`, "utf8");
-      } catch {
-        // Ignore diagnostic file write failures
       }
+    })();
+
+    try {
+      await this.connectPromise;
+    } finally {
+      this.connectPromise = null;
     }
   }
 
   async close(): Promise<void> {
-    if (this.transport) {
+    const transport = this.transport;
+    this.transport = null;
+    this.client = null;
+    this.cachedTools = null;
+    if (transport) {
       try {
-        await this.transport.close();
+        await transport.close();
       } catch {
         // Ignore close errors during teardown
       }
-      this.transport = null;
     }
-    this.client = null;
-    this.cachedTools = null;
   }
 
   async listTools(): Promise<Array<{ name: string; inputSchema?: unknown }>> {
@@ -385,11 +405,15 @@ export class WorldClient {
         if (!this.client) {
           await this.connect();
         }
+        const activeClient = this.client!;
 
-        const raw = await this.client!.callTool({
-          name,
-          arguments: args,
-        });
+        const raw = await activeClient.callTool(
+          {
+            name,
+            arguments: args,
+          },
+          { timeout: 22_000 },
+        );
 
         const parsed = parseToolResultPayload(raw);
         if (raw.isError) {
@@ -406,9 +430,10 @@ export class WorldClient {
         return unwrapWorldEnvelope<T>(name, args, parsed, this.log);
       } catch (err) {
         if (isHttp503Error(err) && attempt < this.maxRetries) {
+          const jitterMs = Math.floor(Math.random() * 250);
           const delayMs = Math.min(
-            this.baseDelayMs * 2 ** attempt,
-            this.maxDelayMs,
+            this.baseDelayMs * 2 ** attempt + jitterMs,
+            4_000,
           );
           attempt += 1;
           this.log("warn", "world.retry_503", {
@@ -417,9 +442,13 @@ export class WorldClient {
             delay_ms: delayMs,
             error: err instanceof Error ? err.message : String(err),
           });
-          // Only tear down the MCP session on transport/HTTP errors, not application-level tool JSON errors
+          // Only tear down the MCP session when the transport itself is dead (Connection closed),
+          // NOT on transient 502/503/504 gateway errors so sibling in-flight calls are not aborted.
           const errMessage = err instanceof Error ? err.message : String(err);
-          if (!errMessage.startsWith(`World tool ${name} failed:`)) {
+          if (
+            !errMessage.startsWith(`World tool ${name} failed:`) &&
+            /connection closed|not connected|session|econnreset/i.test(errMessage)
+          ) {
             await this.close();
           }
           await sleep(delayMs);
