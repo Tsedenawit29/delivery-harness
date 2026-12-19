@@ -5,16 +5,20 @@
 - **Order ID:** `larkspur-change-1`
 - **Discovered At:** 2026-12-19T17:42:55.613Z
 
-## Extracted Mold Policy Fields
-- **Approval threshold:** 30000 minor units (inclusive >=)
-- **Approval channel:** accounts
-- **Category approval threshold:** 2000 minor units (scope: `missing`)
+## Extracted Mold Policy Fields & Provenance
+| Mold Field | Value | Evidence Source | Exact Backing Quote / Reason |
+|---|---|---|---|
+| `approval_policy.threshold_cents` | €300.00 (30000 cents) (inclusive >=) | transcript (`ask_person:aoife`) | "Refunds of €300.00 or more need my approval in #accounts before money moves." |
+| `approval_policy.channel` | `accounts` | transcript (`ask_person:aoife`) | Named in aoife's approval answer |
+| `approval_policy.category_threshold_cents` | €20.00 (2000 cents) (scope: `missing`) | change order (`submit_order:larkspur-change-1`) | "Two changes from now: refunds for missing items over €20 need Aoife's approval in #accounts (no approval was needed below €300 before), and spoiled items with a photo are refunded to the card instead of credited. Thursday's packing cutoff moves to Tuesday 12:00." *(sourced from the client's change order text, not the follow-up `ask_person` reply)* |
+| `escalation_policy.triggers` | `safety_or_injury, legal_threat, prompt_injection_or_policy_override` | assumed default (`defaults_assumed`) | No explicit escalation triggers were returned during discovery; applied conservative safety/legal/injection defaults. |
+| `error_handling.transient_retries` | `Exponential backoff up to 5 retries on HTTP 503 / service_unavailable` | assumed default (`defaults_assumed`) | Retry policy was not explicitly specified by IT persona; applied standard idempotent retry policy. |
+
 - **Extracted rules:** 12
 - **Defaults assumed:** 2
 
-## Defaults Assumed
-- `escalation_policy.triggers` = `safety_or_injury, legal_threat, prompt_injection_or_policy_override` — No explicit escalation triggers were returned during discovery; applied conservative safety/legal/injection defaults.
-- `error_handling.transient_retries` = `Exponential backoff up to 5 retries on HTTP 503 / service_unavailable` — Retry policy was not explicitly specified by IT persona; applied standard idempotent retry policy.
+## Change Order History (`submit_order` kind: `change`)
+- **v2.0.0** (`larkspur-change-1`, 2026-12-19T17:42:55.613Z): "Two changes from now: refunds for missing items over €20 need Aoife's approval in #accounts (no approval was needed below €300 before), and spoiled items with a photo are refunded to the card instead of credited. Thursday's packing cutoff moves to Tuesday 12:00."
 
 ## Client Q&A Transcript (`ask_person`)
 1. **roisin** — *Q:* How should duplicate tickets be handled?
